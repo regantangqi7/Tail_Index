@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+*.egg-info/
+.env
+缓存/
+输出/
+输入/
+~$*
+测试/验证记录.json
+.env.*
+*.xlsx
+*.xls
+*.csv
+*.zip
+*.log

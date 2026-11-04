@@ -1,0 +1,3 @@
+# 行情模块另行安装；由pip选择与当前电脑兼容的官方SDK。
+--index-url https://blpapi.bloomberg.com/repository/releases/python/simple/
+blpapi==3.26.9.1

@@ -1,0 +1,2 @@
+# 基础计算与Notebook依赖统一由pyproject.toml维护；在项目根目录安装。
+-e .[notebook]

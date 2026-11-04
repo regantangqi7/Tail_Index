@@ -1,0 +1,390 @@
+"""六个独立业务入口。Notebook仅负责参数和展示，不相互执行。"""
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+import io
+import json
+from pathlib import Path
+import re
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from .reports import load_reports,stock_rows,sha256,day
+from .holdings import build_holdings
+from .storage import write_workbook,atomic_json
+
+
+@dataclass
+class Result:
+    tables: dict
+    files: list
+    message: str
+
+
+def required(value,label):
+    if value is None or (isinstance(value,str) and not value.strip()):
+        raise ValueError(f'请先在开头的参数区填写：{label}')
+    return value
+
+
+def resolve(root,value,default):
+    path = Path(value or default)
+    return path if path.is_absolute() else Path(root)/path
+
+
+def reports(root,as_of,report_dir=''):
+    aliases_path = Path(root)/'输入/客户映射.json'
+    aliases = json.loads(aliases_path.read_text(encoding='utf-8')) if aliases_path.exists() else {}
+    result = load_reports(resolve(root,report_dir,'输入/成交回报'),as_of,aliases=aliases)
+    if aliases_path.exists():
+        result.sources = pd.concat([result.sources,pd.DataFrame([{'业务日期':'','类型':'客户映射',
+            '源文件':aliases_path.name,'SHA256':sha256(aliases_path),'读取状态':json.dumps(aliases,ensure_ascii=False)}])],ignore_index=True)
+    return result
+
+
+def finish(root,stem,tables,message,output_dir=''):
+    path = resolve(root,output_dir,'输出')/(stem+'.xlsx')
+    tables = dict(tables)
+    tables['口径说明'] = pd.DataFrame([{'项目':'说明','内容':message},
+        {'项目':'生成时间','内容':datetime.now(ZoneInfo('Asia/Taipei')).isoformat()},
+        {'项目':'金额币种','内容':'按列名或币种字段标示，不含手续费；库存为USD，额度另列CNY，韩股原币为KRW'}])
+    return Result(tables,[write_workbook(path,tables)],message)
+
+
+def inventory(root,as_of,*,report_dir='',output_dir=''):
+    automatic=as_of is None
+    cutoff=datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d') if automatic else day(required(as_of,'库存截止日 AS_OF'))
+    data = reports(root,cutoff,report_dir)
+    latest=pd.Timestamp(data.index_trades['日期'].max()).strftime('%Y%m%d')
+    as_of=latest if automatic else cutoff
+    tables=build_holdings(data)
+    tables['日期说明']=pd.DataFrame([{'库存截止日':as_of,'最新成交日':latest,'命名日期含义':'库存截止日',
+        '日期选择':'自动取最新成交日' if automatic else '手动指定截止日',
+        '成交日期口径':'市场当地交易日；实际北京时间转换校验，美股自动适用纽约冬夏令时'}])
+    return finish(root,'库存_'+as_of,tables,
+        f'库存截止日={as_of}；最新成交日={latest}。'
+        '库存累计至指定日，完全按双回报；指数份数、点位、金额直接取互换回报。'
+        '股票支持原始现货委托明细或旧股票回报；现货明细按指数、方向及金额唯一配对隔夜行，客户取隔夜交易对手。'
+        '多笔备注可以合并对应一行隔夜成交，不能唯一分配时停止；两边原金额及差额均保留。'
+        '净成交流出USD=买入金额−卖出金额，不代表剩余持仓成本；不取行情。',output_dir)
+
+
+def baskets(root,as_of,codes=None,refresh=False):
+    from .website import ensure_snapshot
+    from .indexdata import discover_indices
+    from .index_reference import load_index_basket
+    folder = Path(root)/'缓存/网站'
+    snapshot = ensure_snapshot(folder,as_of,refresh=refresh)
+    available = discover_indices(snapshot.directory,as_of,required_providers=())
+    requested = list(available) if codes is None else list(codes)
+    if not requested: raise ValueError('没有需要读取的指数')
+    output,records = {},[]
+    for code in requested:
+        basket,date,sources = load_index_basket(code,as_of,folder)
+        basket.attrs['清单日期'] = date
+        # 计算清单没有指数全称，展示使用完整代码，不另读收益类型配套文件。
+        name = code
+        basket.attrs['指数名称'] = name
+        output[code] = basket
+        records.extend({'指数代码':code,**r} for r in sources)
+    return output,pd.DataFrame(records)
+
+
+def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
+             index_close_file='',bbg_host='localhost',bbg_port=8194,output_dir=''):
+    from .tracking import value_and_track
+    from .market import closing_prices
+    as_of = day(required(as_of,'跟踪估值日 AS_OF'))
+    data = reports(root,as_of,report_dir)
+    holdings = build_holdings(data)
+    client_positions = holdings['客户指数持仓']
+    codes = list(client_positions.loc[client_positions['指数份数'].ne(0),'指数代码'].drop_duplicates())
+    loaded,sources = baskets(root,as_of,codes,refresh_web) if codes else ({},pd.DataFrame(columns=['指数代码','文件']))
+    components,stock_links = [],{}
+    for code,basket in loaded.items():
+        for _,row in basket.iterrows():
+            ticker = row['证券代码']
+            symbol = ticker.split()[0]
+            if symbol in stock_links and stock_links[symbol]!=ticker: raise ValueError('同名证券存在不同清单链接')
+            stock_links[symbol] = ticker
+            components.append({'指数代码':code,'证券代码':symbol,'证券名称':row['证券简称'],
+                '每份指数股数':row['清单股数'],'清单日期':basket.attrs['清单日期']})
+    client_stocks = holdings['客户指数股票持仓']
+    for symbol in client_stocks.loc[client_stocks['证券数量'].ne(0),'证券代码'].unique():
+        stock_links.setdefault(symbol,symbol+' US Equity')
+    manual = resolve(root,index_close_file,index_close_file) if index_close_file else ''
+    iq,sq = closing_prices(root,as_of,codes,stock_links,refresh=refresh_quotes,manual_indices=manual,
+                          host=bbg_host,port=bbg_port)
+    components = pd.DataFrame(components,columns=['指数代码','证券代码','证券名称','每份指数股数','清单日期'])
+    tables = value_and_track(data,components,iq,sq,as_of)
+    if data.raw_checks is not None and not data.raw_checks.empty:
+        tables['原始明细核对']=data.raw_checks.copy()
+    tables['收盘行情'] = pd.concat([iq.rename(columns={'指数代码':'代码','参考点位':'收盘价格USD'}).assign(类型='指数'),
+                                  sq.rename(columns={'证券代码':'代码','当前价格':'收盘价格USD'}).assign(类型='股票')],ignore_index=True)
+    tables['成分依据'] = components
+    tables['网站资料来源'] = sources
+    return finish(root,'跟踪_'+as_of,tables,'独立重读双回报，使用指定日收盘价。对冲误差=股票市值−指数市值；'
+        '绝对误差先在客户、指数、证券明细取绝对值再加总，bps以指数市值绝对值为分母；'
+        '零指数市值的bps留空。成本按原回报金额移动加权平均，按日期及原回报行序处理；'
+        '业务盈亏=正股对冲盈亏−客户指数盈亏，分别展示已实现、未实现及累计盈亏；'
+        '已平仓历史继续保留。仅含交易价差，不含未提供的手续费、融资、分红及公司行动。',output_dir)
+
+
+def live_context(root,as_of,index_code,refresh_web,host,port,order_fields=False):
+    from .index_reference import bloomberg_snapshot,validate_quote_dates
+    code = str(required(index_code,'指数代码 INDEX_CODE')).strip().upper().removesuffix(' INDEX')
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9._-]*',code): raise ValueError('指数代码格式不正确')
+    loaded,sources = baskets(root,as_of,[code],refresh_web)
+    basket = loaded[code]
+    tickers = list(basket['证券代码'])
+    extra = ('NAME','EQY_PRIM_EXCH_SHRT','ID_MIC_PRIM_EXCH') if order_fields else ('NAME',)
+    quotes,warnings,started = bloomberg_snapshot(tickers+[code+' Index'],host,port,required_tickers=tickers,extra_fields=extra)
+    today = datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d')
+    validate_quote_dates(quotes,tickers,today)
+    return code,basket,quotes,sources,warnings,started
+
+
+def pricing_fx(root,quotes,basket,currency='USD',*,need_cny=False,host='localhost',port=8194):
+    from .fx import latest_usd_cny,latest_krw_cny
+    korean = currency=='KRW' or 'KRW' in set(quotes.reindex(basket['证券代码'])['CRNCY'])
+    cache = Path(root)/'缓存/汇率'
+    usd = latest_usd_cny(cache,bbg_host=host,bbg_port=port) if korean or need_cny else None
+    krw = latest_krw_cny(cache,bbg_host=host,bbg_port=port) if korean else None
+    return usd,krw
+
+
+def reference(root,as_of,index_code,*,refresh_web=False,bbg_host='localhost',bbg_port=8194,output_dir=''):
+    from .index_reference import calculate_index_reference
+    as_of = day(required(as_of,'清单日期 AS_OF'))
+    code,basket,quotes,sources,warnings,started = live_context(root,as_of,index_code,refresh_web,bbg_host,bbg_port)
+    usd,krw = pricing_fx(root,quotes,basket,host=bbg_host,port=bbg_port)
+    rates = {'KRW':Decimal(str(krw['rate']))/Decimal(str(usd['rate']))} if krw else None
+    detail,summary = calculate_index_reference(basket,quotes,code+' Index',fx_to_usd=rates)
+    summary.update(指数代码=code,清单日期=basket.attrs['清单日期'],取价开始时间=str(started))
+    return finish(root,'参考点位_'+code+'_'+as_of,{'参考点位':pd.DataFrame([summary]),'成分贡献':detail,
+        '行情':quotes.reset_index(),'网站资料来源':sources,'行情提示':pd.DataFrame({'提示':warnings}),
+        '汇率':pd.DataFrame([r for r in (usd,krw) if r])},
+        '使用最新成分股价格合成参考点位；AS_OF为清单选择日，不是历史估值日。历史收盘估值请使用持仓跟踪。',output_dir)
+
+
+def orders(root,as_of,index_code,input_type,value,*,currency='USD',side='买入',price_type='MOC',short_sell='否',
+           index_name='',refresh_web=False,bbg_host='localhost',bbg_port=8194,output_dir=''):
+    from .orders import calculate_orders,export_template
+    from .order_template import read_template_markets
+    as_of = day(required(as_of,'清单日期 AS_OF'))
+    required(value,'委托金额或份数 VALUE')
+    if side not in ('买入','卖出') or price_type not in ('市价','MOC') or short_sell not in ('是','否'):
+        raise ValueError('请核对方向、价格类型或沽空标识')
+    if side=='买入' and short_sell=='是': raise ValueError('买入不能标记沽空')
+    code,basket,quotes,sources,warnings,started = live_context(root,as_of,index_code,refresh_web,bbg_host,bbg_port,True)
+    usd,krw = pricing_fx(root,quotes,basket,currency if input_type=='金额' else 'USD',
+        need_cny=input_type=='金额' and currency=='CNY',host=bbg_host,port=bbg_port)
+    fx = {'USD/CNY':usd,'KRW/CNY':krw} if krw else usd
+    fx_records = [r for r in (usd,krw) if r]
+    template = Path(root)/'输入/境外委托导入模板.xlsx'
+    detail,summary = calculate_orders(basket,quotes,code+' Index',input_type,value,currency,
+        read_template_markets(template),usd_cny=usd['rate'] if usd else None,krw_cny=krw['rate'] if krw else None)
+    folder = resolve(root,output_dir,'输出')
+    stamp = datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d_%H%M%S%f')
+    stem = f'交易清单_{code}_{stamp}'
+    output = folder/(stem+'.xlsx')
+    record_path = folder/(stem+'_原单.json')
+    export_template(detail,output,template,side,price_type,short_sell)
+    exact = {r['证券代码']:str(r['清单股数']) for _,r in basket.iterrows()}
+    saved = detail.to_dict('records')
+    for row in saved: row['每份股数'] = exact[row['彭博代码']]
+    record = {'schema':'tail-index-order-v2','指数代码':code,'指数名称':index_name or basket.attrs['指数名称'],
+        '清单日期':basket.attrs['清单日期'],'方向':side,'价格类型':price_type,'输入类型':input_type,'输入值':str(value),
+        '金额币种':currency,'生成时间':datetime.now(ZoneInfo('Asia/Taipei')).isoformat(),'取价开始时间':str(started),
+        '委托文件':output.name,'委托SHA256':sha256(output),'汇率':fx,'计算摘要':summary,'成分明细':saved,
+        '网站资料来源':sources.to_dict('records'),'行情':quotes.reset_index().to_dict('records'),'行情提示':warnings}
+    try: atomic_json(record_path,record)
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
+    tables = {'委托摘要':pd.DataFrame([{**summary,'指数代码':code,'方向':side,
+        '汇率来源':'；'.join(dict.fromkeys(r['provider'] for r in fx_records)) if fx_records else '无需换汇'}]),'委托核对':detail}
+    if fx_records: tables['汇率'] = pd.DataFrame(fx_records)
+    return Result(tables,[output,record_path],'已按整数指数份数生成交易清单和原单记录；原单用于可选的成交反算。')
+
+
+def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_web=False,bbg_host='localhost',bbg_port=8194,output_dir=''):
+    from .quota import calculate_quota,match_gams,load_quota_inventory,remaining_index_costs
+    from .fx import latest_usd_cny,latest_krw_cny
+    as_of = day(as_of if as_of is not None and str(as_of).strip() else datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d'))
+    source = resolve(root,gams_file,'输入/GAMS/GAMS风控额度_'+as_of+'.xlsx')
+    if not source.exists(): raise FileNotFoundError(f'缺少GAMS额度文件：{source}')
+    source_date=re.search(r'(\d{8})',source.stem)
+    if source_date and day(source_date[1])!=as_of:
+        raise ValueError(f'GAMS文件日期{source_date[1]}与额度测算日期{as_of}不一致：{source.name}')
+    raw = pd.read_excel(source,dtype=object)
+    columns = {'证券代码','市场名称','理论可用'}
+    if not columns.issubset(raw): raise ValueError('GAMS缺少证券代码、市场名称或理论可用')
+    raw['证券代码'] = raw['证券代码'].astype(str).str.strip().str.upper()
+    loaded,sources = baskets(root,as_of,None,refresh_web)
+    msci=[code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='msci']
+    index_trades,inventory_sources=load_quota_inventory(root,as_of,list(loaded),report_dir=report_dir)
+    parts = []
+    for code,basket in loaded.items():
+        b = basket.copy()
+        b['彭博代码'] = b['证券代码']
+        b['证券代码'] = b['证券代码'].str.split().str[0]
+        b['指数代码'],b['指数名称'],b['清单日期'] = code,basket.attrs['指数名称'],basket.attrs['清单日期']
+        parts.append(b)
+    components = pd.concat(parts,ignore_index=True)
+    components = match_gams(components,raw)
+    fx = latest_usd_cny(Path(root)/'缓存/汇率',bbg_host=bbg_host,bbg_port=bbg_port)
+    fx_records = [fx]
+    if components['GAMS市场组'].eq('KR').any():
+        krw = latest_krw_cny(Path(root)/'缓存/汇率',bbg_host=bbg_host,bbg_port=bbg_port)
+        fx_records.append(krw)
+    else:
+        krw = None
+    rate_map = {'US':fx['rate'],'KR':krw['rate'] if krw else None}
+    components['人民币换算汇率'] = components['GAMS市场组'].map(rate_map)
+    if components['人民币换算汇率'].isna().any():
+        groups = components.loc[components['人民币换算汇率'].isna(),'GAMS市场组'].unique()
+        raise ValueError(f'以下市场尚缺本币/CNY换算配置：{list(groups)}')
+    components['报价币种'] = components['GAMS市场组'].map({'US':'USD','KR':'KRW'})
+    components['换算汇率_USD每原币']=components['人民币换算汇率']/fx['rate']
+    components['调整后开盘参考价_USD']=components['调整后开盘参考价']*components['换算汇率_USD每原币']
+    components['每份参考价值USD']=components['清单股数']*components['调整后开盘参考价_USD']
+    components['参考点位']=components.groupby('指数代码')['每份参考价值USD'].transform('sum')
+    components['权重']=components['每份参考价值USD']/components['参考点位']
+    components['每份参考价值CNY'] = (components['清单股数']*components['调整后开盘参考价']
+                                      *components['人民币换算汇率'])
+    inventory_costs=remaining_index_costs(index_trades,fx['rate'])
+    occupied=inventory_costs.groupby('指数代码')['已占用成本CNY'].sum().to_dict()
+    table,checks = calculate_quota(components,fx['rate'],missing_policy,
+        msci_indices=msci,occupied_cny={code:occupied.get(code,Decimal(0)) for code in msci})
+    sources = pd.concat([sources,inventory_sources,pd.DataFrame([{'文件':source.name,'SHA256':sha256(source)}])],ignore_index=True)
+    return finish(root,'额度_'+as_of,{'额度汇总':table,'限制标的核对':checks,'成分额度明细':components,
+        '库存成本占用':inventory_costs,'指数成交流水':index_trades,
+        '汇率':pd.DataFrame(fx_records),'来源文件':sources},'全部指数按成分证券代码及市场匹配GAMS；'
+        '人民币占用按股票本币参考价×本币/CNY汇率计算，韩股直接使用KRW/CNY；'
+        '仅使用计算清单的每份股数和本币参考价格；非USD点位展示用本次汇率换算，不读取配套验证或开盘文件。每个指数独立测算完整篮子可新增份数，向下取整；'
+        '各指数额度共享GAMS，不能将不同指数上限同时用满。使用最新汇率，Yahoo优先、彭博备用。'
+        '每个MSCI指数独立上限5亿元CNY；可新增额度取GAMS篮子上限与max(5亿元−未平仓成本占用,0)的较小值，再向下取整份数。'
+        '指数库存直接累计截至测算日全部正式隔夜回报，无需股票回报或先运行库存Notebook；成本按客户分别移动加权，'
+        '按原USD成交金额计算，使用本次USD/CNY折算人民币，客户间多空成本取绝对值后加总，不互相抵销。'
+        '平仓释放成本而非减去卖出收入；GAMS本身为成分股剩余额度，不再扣一次股票库存。'
+        '缺失处理='+missing_policy+'；负额度按0。',output_dir)
+
+
+def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None,refresh_web=False,output_dir=''):
+    from .fills import infer_report_groups
+    from .index_reference import positive_decimal
+    source = resolve(root,required(report_file,'股票回报 REPORT_FILE'),report_file)
+    match = re.search(r'(\d{8})',source.stem)
+    if not match: raise ValueError('股票回报文件名缺少业务日期')
+    date = day(match[1]);digest = sha256(source)
+    from .reports import rows,raw_execution_rows
+    raw=rows(source)
+    is_raw=bool(raw and '委托序号' in raw[0][1])
+    audit=None
+    if is_raw:
+        from .website import ensure_snapshot
+        from .indexdata import discover_indices
+        snapshot=ensure_snapshot(Path(root)/'缓存/网站',date,refresh=refresh_web)
+        known=discover_indices(snapshot.directory,date,required_providers=())
+        stocks,audit=raw_execution_rows(source,date,known,report_currency)
+        if stocks.empty: raise ValueError('原始委托明细中没有可反算的指数实际成交，请核对备注和成交数量')
+    else:
+        stocks = stock_rows(source,date)
+    loaded,sources = baskets(root,date,stocks['指数代码'].unique(),refresh_web)
+    for code,basket in loaded.items():
+        if basket.attrs['清单日期']!=date:
+            raise ValueError(f'{code}缺少成交日{date}清单，不能用{basket.attrs["清单日期"]}清单代替')
+    tables = infer_report_groups(stocks,loaded)
+    if audit is not None:
+        tables['原始明细核对']=audit
+        tables['已采用成交']=stocks
+    if report_currency not in ('USD','CNY','KRW'): raise ValueError('回报币种支持USD、CNY、KRW')
+    rate = Decimal(1) if report_currency=='USD' else positive_decimal(report_fx_to_usd,'请明确填写1回报原币对应USD的汇率')
+    if report_currency!='USD':
+        for name,table in tables.items():
+            for column in list(table.columns):
+                if column.endswith('_USD') or column=='点位贡献':
+                    table[column.removesuffix('_USD')+'_'+report_currency] = table[column]
+                    table[column] = table[column].map(lambda v: None if pd.isna(v) else v*rate if isinstance(v,Decimal) else v*float(rate))
+    if sha256(source)!=digest: raise ValueError('读取期间股票回报已变化，请重新运行')
+    tables['来源文件'] = pd.concat([pd.DataFrame([{'文件':source.name,'SHA256':digest}]),sources],ignore_index=True)
+    tables['回报换算'] = pd.DataFrame([{'回报金额币种':report_currency,'换算汇率_USD每原币':rate}])
+    return finish(root,'成交反算_'+date,tables,
+        '只读取当日股票回报或境外现货委托明细与当日成分清单，无需原单或互换回报。'
+        '原始委托仅使用当日成交数量及成交金额，忽略累计字段；非指数业务和零成交逐行保留核对记录。'
+        '原始委托分笔按指数、备注、方向，不要求客户；同指数同方向同备注视为同一笔，不同客户需用不同分笔号。'
+        '旧格式含客户的股票回报继续按客户、指数、备注、方向分笔；'
+        '指数汇总按指数及方向合并全部客户的股票金额和股数，重算逐股加权均价后合成点位。'
+        '买卖分开，成交份数按总金额/点位四舍五入（0.5进1）；缺少成分成交价时点位和份数留空。'
+        '不推断原委托完成情况，不写正式库存。',output_dir)
+
+
+def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',report_fx_to_usd=None,output_dir=''):
+    from .fills import infer_index_price
+    from .index_reference import positive_decimal
+    required(report_file,'股票回报 REPORT_FILE'); required(order_record,'原单记录 ORDER_RECORD')
+    required(remark,'成交备注 REMARK'); required(client,'库存客户 CLIENT')
+    source = resolve(root,report_file,report_file)
+    path = resolve(root,order_record,order_record)
+    record = json.loads(path.read_text(encoding='utf-8'))
+    if record.get('schema')!='tail-index-order-v2': raise ValueError('请选择新交易清单生成的_原单.json')
+    if report_currency not in ('USD','CNY','KRW'): raise ValueError('回报金额币种仅支持USD、CNY、KRW')
+    rate = Decimal(1)
+    fx_basis = 'USD回报无需换算'
+    if report_currency!='USD':
+        if report_fx_to_usd is not None:
+            rate = positive_decimal(report_fx_to_usd,'回报原币兑USD汇率')
+            fx_basis = '参数区明确指定的原币兑USD汇率'
+        else:
+            saved_fx = record.get('汇率') or {}
+            usd = saved_fx.get('USD/CNY',saved_fx)
+            krw = saved_fx.get('KRW/CNY') or {}
+            usd_rate = positive_decimal(usd.get('rate'),'原单USD/CNY汇率；也可明确指定回报换算汇率')
+            rate = ((positive_decimal(krw.get('rate'),'原单KRW/CNY汇率') if report_currency=='KRW' else Decimal(1))
+                    /usd_rate)
+            fx_basis = '原单保存的汇率；如成交另约汇率，请在参数区明确指定'
+    order_name = str(record['委托文件'])
+    if Path(order_name).name!=order_name: raise ValueError('原单委托文件路径不正确')
+    if sha256(path.parent/order_name)!=record['委托SHA256']: raise ValueError('原委托文件内容已变化')
+    match = re.search(r'(\d{8})',source.stem)
+    if not match: raise ValueError('股票回报文件名缺少日期')
+    date = day(match[1])
+    if day(record['清单日期'])>date: raise ValueError('原单使用了成交日之后的清单')
+    stocks = stock_rows(source,date)
+    selected = stocks.loc[stocks['备注'].eq(remark.upper())&stocks['客户名称'].eq(client)]
+    if selected.empty: raise ValueError('未找到该备注和客户的股票成交')
+    if set(selected['指数代码'])!={record['指数代码']} or set(selected['买卖方向'])!={record['方向']}:
+        raise ValueError('成交指数或方向与原单不同')
+    basket = pd.DataFrame(record['成分明细'])
+    unknown = set(selected['证券代码'])-set(basket['证券代码'])
+    if unknown: raise ValueError(f'成交证券不在原单：{unknown}')
+    rows = []
+    for _,r in basket.iterrows():
+        group = selected.loc[selected['证券代码'].eq(r['证券代码'])]
+        qty = sum(group['交易数量'],Decimal(0)); amount = sum(group['交易金额'],Decimal(0))
+        rows.append({'证券代码':r['证券代码'],'交易市场':r['交易市场'],'委托方向':record['方向'],
+                     '委托数量':r['委托数量'],'成交数量':qty,'成交均价':amount/qty if qty else 0,
+                     '成交金额':amount})
+    detail,summary = infer_index_price(pd.DataFrame(rows),basket,record['计算摘要']['指数份数'])
+    if report_currency!='USD':
+        # 先在回报原币中精确确定份数，再换算展示，避免换汇精度改变半份取整结果。
+        for key in ('成交点位_USD','实际成交金额_USD','指数名义成交金额_USD','名义与股票成交金额差_USD'):
+            summary[key.removesuffix('_USD')+'_'+report_currency] = summary[key]
+            if summary[key] is not None: summary[key] *= rate
+        detail['成交均价_原币'] = detail['成交均价_USD']
+        detail['成交金额_原币'] = detail['成交金额_USD']
+        for key in ('成交均价_USD','成交金额_USD','点位贡献','偏差金额_USD'):
+            detail[key] *= float(rate)
+    summary.update(指数代码=record['指数代码'],备注=remark,客户名称=client)
+    return finish(root,f'成交反算_{record["指数代码"]}_{date}_{uuid4().hex[:6]}',
+        {'反算结果':pd.DataFrame([summary]),'成分反算':detail,
+         '回报换算':pd.DataFrame([{'回报金额币种':report_currency,'换算汇率_USD每原币':rate,'换算依据':fx_basis}]),
+         '来源文件':pd.DataFrame([
+            {'文件':source.name,'SHA256':sha256(source)},{'文件':path.name,'SHA256':sha256(path)}])},
+        '成交点位=原单每份股数×各股票实际成交均价之和；成交份数=股票总成交金额/成交点位，'
+        '按0.5进1四舍五入为整数。缺少任何成分成交价时点位和份数均留空；'
+        '整数名义金额差额与逐股对冲偏差分别列示，原计划份数仅作比较。'
+        '正式库存份数和点位仍直接取互换回报。',output_dir)

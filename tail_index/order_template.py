@@ -1,0 +1,56 @@
+"""模板市场核对；只接受已明确支持的主交易所，不按后缀猜测。"""
+import re
+import pandas as pd
+from openpyxl import load_workbook
+
+
+def read_template_markets(template_path):
+    """交易市场以原模板B2的实际下拉选项为准。"""
+    book = load_workbook(template_path)
+    try:
+        rules = [d for d in book['委托信息'].data_validations.dataValidation
+                 if d.type=='list' and 'B2' in d.sqref]
+        if len(rules)!=1:
+            raise ValueError('模板B2交易市场下拉规则缺失或不唯一。')
+        formula = rules[0].formula1
+        if not formula or not (formula.startswith('"') and formula.endswith('"')):
+            raise ValueError('交易市场下拉规则已变化，请核对模板后再适配。')
+        values = [s.strip() for s in formula[1:-1].split(',')]
+        if not all(values) or len(values)!=len(set(values)):
+            raise ValueError('模板交易市场选项为空或重复。')
+        return set(values)
+    finally:
+        book.close()
+
+
+def resolve_order_identity(ticker, quote, allowed_markets=None):
+    """彭博主交易所MIC与简称须互相一致，且与明确交易所的证券代码一致。"""
+    match = re.fullmatch(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|KP) Equity',str(ticker))
+    if not match:
+        raise ValueError(f'尚未支持或需核对导入代码格式：{ticker}')
+    mic = quote.get('ID_MIC_PRIM_EXCH')
+    primary = quote.get('EQY_PRIM_EXCH_SHRT')
+    if pd.isna(mic) or pd.isna(primary) or not mic or not primary:
+        raise ValueError(f'{ticker}缺少彭博主交易所信息，不能按代码后缀代填。')
+    mic,primary = str(mic).strip().upper(),str(primary).strip().upper()
+    rules = {
+        'XNGS':({'UW'},'纳斯达克'),
+        'XNMS':({'UQ'},'纳斯达克'),
+        'XNAS':({'UW','UQ'},'纳斯达克'),
+        'XNYS':({'UN'},'纽交所'),
+        # 原模板辅助页明确将P归为“纽交所”；这里保留其NYSE Arca口径。
+        'ARCX':({'UP'},'纽交所'),
+        'XKRX':({'KP'},'韩国交易所'),
+    }
+    if mic not in rules:
+        raise ValueError(f'{ticker}主交易所{mic}/{primary}尚未获得模板市场映射，停止导出。')
+    codes,market = rules[mic]
+    if primary not in codes:
+        raise ValueError(f'{ticker}主交易所MIC与简称冲突：{mic}/{primary}')
+    if match[2]!='US' and match[2]!=primary:
+        raise ValueError(f'清单代码{ticker}与彭博主交易所{primary}/{mic}冲突，请先核对。')
+    if allowed_markets is not None and market not in allowed_markets:
+        raise ValueError(f'{ticker}对应市场“{market}”不在原模板允许列表内。')
+    return {'证券代码':match[1],'交易市场':market,
+            '彭博主交易所':primary,'主交易所MIC':mic}
+

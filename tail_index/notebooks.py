@@ -1,0 +1,145 @@
+"""一致的Notebook定义与结果显示；维护时运行 python -m tail_index.notebooks。"""
+from pathlib import Path
+
+BOOTSTRAP = '''from pathlib import Path
+import sys
+import importlib
+
+_cwd = Path.cwd().resolve()
+ROOT = next((p for p in (_cwd, *_cwd.parents, _cwd / "Tail_Index")
+             if (p / "tail_index" / "api.py").is_file()), None)
+if ROOT is None:
+    raise FileNotFoundError("请从Tail_Index文件夹打开Notebook")
+sys.path.insert(0, str(ROOT)) if str(ROOT) not in sys.path[:1] else None
+# 重新载入本项目代码，避免旧Jupyter内核保留升级前接口。
+for _name in list(sys.modules):
+    if _name == "tail_index" or _name.startswith("tail_index."):
+        del sys.modules[_name]
+importlib.invalidate_caches()
+from tail_index import api
+from tail_index.notebooks import show
+'''
+
+SPECS = [
+    ('01_库存管理', '现货委托明细与隔夜回报按日期、指数、方向及金额唯一配对；客户取隔夜回报，兼容历史旧股票回报。',
+'''AS_OF = None                   # 自动取最新成交日；历史截止日可填YYYYMMDD
+REPORT_DIR = "输入/成交回报"      # 现货委托明细与隔夜回报；保留完整历史
+OUTPUT_DIR = "输出"              # 同日期重跑替换同一份库存表
+''',
+     'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR)'),
+    ('02_持仓跟踪', '独立读取现货委托明细与隔夜回报（兼容历史旧格式），按指定日收盘价展示已实现、未实现及累计业务盈亏。',
+'''AS_OF = "20261026"             # 收盘估值日；只接受该日价格
+REPORT_DIR = "输入/成交回报"
+INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、价格日期、来源
+REFRESH_WEB = False             # False优先使用该日网站资料缓存；缺少则自动下载
+REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；缺少则向彭博补取
+BBG_HOST = "localhost"
+BBG_PORT = 8194
+OUTPUT_DIR = "输出"
+''',
+     'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+    ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，再生成原生委托模板。',
+'''AS_OF = "20261026"             # 清单选择日；请改为本次业务所需日期
+INDEX_CODE = ""                # 必填，例如 NU119053
+INPUT_TYPE = "金额"            # 金额 / 份数（整数）
+VALUE = None                   # 必填：正的金额或整数份数；金额换算份数向下取整
+CURRENCY = "USD"               # USD / CNY / KRW；韩股可用KRW或CNY金额
+SIDE = "买入"                  # 买入 / 卖出
+PRICE_TYPE = "MOC"             # MOC / 市价
+SHORT_SELL = "否"              # 是 / 否；买入不可设为是
+INDEX_NAME = ""                # 可选显示名称，留空读取官方名称
+REFRESH_WEB = False
+BBG_HOST = "localhost"
+BBG_PORT = 8194
+OUTPUT_DIR = "输出"
+''',
+     'api.orders(ROOT, AS_OF, INDEX_CODE, INPUT_TYPE, VALUE, currency=CURRENCY, side=SIDE, price_type=PRICE_TYPE, short_sell=SHORT_SELL, index_name=INDEX_NAME, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+    ('04_额度测算', '逐股匹配GAMS；每个MSCI指数独立上限5亿元，直接读取隔夜回报扣减未平仓平均成本。',
+'''AS_OF = None                   # 自动使用台北当天；历史日可填YYYYMMDD
+GAMS_FILE = ""                 # 留空读取 输入/GAMS/GAMS风控额度_日期.xlsx
+REPORT_DIR = "输入/成交回报"      # 累计全部历史隔夜回报；不要求股票回报
+MISSING_POLICY = "zero"        # zero：缺失额度按0；block：该指数结果留空
+REFRESH_WEB = False
+BBG_HOST = "localhost"         # Yahoo不可用时的彭博备用连接
+BBG_PORT = 8194
+OUTPUT_DIR = "输出"
+''',
+     'api.quota(ROOT, AS_OF, gams_file=GAMS_FILE, report_dir=REPORT_DIR, missing_policy=MISSING_POLICY, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+    ('05_参考点位', '按最新成分股行情合成当前参考点位；历史收盘估值使用持仓跟踪。',
+'''AS_OF = "20261026"             # 清单选择日；不代表历史行情日
+INDEX_CODE = ""                # 必填，例如 NU119053
+REFRESH_WEB = False
+BBG_HOST = "localhost"
+BBG_PORT = 8194
+OUTPUT_DIR = "输出"
+''',
+     'api.reference(ROOT, AS_OF, INDEX_CODE, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+    ('06_成交反算', '支持境外现货委托明细，无需客户名称；按指数/备注/方向反算分笔及汇总点位，兼容旧股票回报。',
+'''REPORT_FILE = "输入/成交回报/境外现货委托明细20261102.xlsx"  # 唯一必填：日期从文件名读取
+REPORT_CURRENCY = "USD"         # 回报成交金额币种：USD / KRW / CNY
+REPORT_FX_TO_USD = None          # USD无需填写；非USD填写1回报原币对应多少USD
+REFRESH_WEB = False             # 清单缺少时自动下载；True明确刷新
+OUTPUT_DIR = "输出"
+''',
+     'api.daily_inverse(ROOT, REPORT_FILE, report_currency=REPORT_CURRENCY, report_fx_to_usd=REPORT_FX_TO_USD, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
+]
+
+
+def generate(root):
+    import nbformat
+    root = Path(root)
+    for stem,description,params,call in SPECS:
+        book = nbformat.v4.new_notebook()
+        book.metadata['kernelspec'] = {'display_name':'Tail_Index (.venv)','language':'python','name':'tail-index'}
+        book.metadata['language_info'] = {'name':'python'}
+        book.cells = [
+            nbformat.v4.new_markdown_cell(f'# {stem[3:]}\n\n{description}\n\n只修改下面的参数，再选择“运行全部”。六个入口可以独立使用，编号仅用于排列。'),
+            nbformat.v4.new_markdown_cell('## 1. 输入参数\n\n日期示例为2026-10-26。请按当前业务修改；所有路径支持项目内相对路径或完整路径。'),
+            nbformat.v4.new_code_cell(params,metadata={'tags':['parameters']}),
+            nbformat.v4.new_markdown_cell('## 2. 载入工具\n\n保持此格原样，运行全部时自动完成。'),
+            nbformat.v4.new_code_cell(BOOTSTRAP,metadata={'jupyter':{'source_hidden':True}}),
+            nbformat.v4.new_markdown_cell('## 3. 执行并查看结果\n\n结果保存在输出文件夹。必填项缺失或数据不完整时会明确提示。'),
+            nbformat.v4.new_code_cell('result = '+call+'\nshow(result, ROOT)')]
+        nbformat.validate(book)
+        nbformat.write(book,root/(stem+'.ipynb'))
+
+
+def show(result,root):
+    import pandas as pd
+    from IPython.display import display,Markdown,FileLink
+    display(Markdown('**处理完成。** '+result.message))
+    if '委托摘要' in result.tables:
+        summary = result.tables['委托摘要'].iloc[0]
+        display(Markdown(f'**本次锁定指数份数：{summary["指数份数"]:,.0f} 份**\n\n'
+            f'对应指数名义金额：{summary["整数份数对应金额_USD"]:,.2f} USD；'
+            f'原输入折算金额：{summary["目标金额_USD"]:,.2f} USD。'
+            '股票取整后的预计委托金额及差额见下方核对表。'))
+        if '定份参考点位_KRW' in summary:
+            display(Markdown(f'**韩元参考点位：{summary["定份参考点位_KRW"]:,.4f} KRW**\n\n'
+                f'整数份数对应金额：{summary["整数份数对应金额_KRW"]:,.2f} KRW；'
+                f'预计股票委托金额：{summary["预计委托金额_KRW"]:,.2f} KRW。'))
+    if '反算结果' in result.tables:
+        summary = result.tables['反算结果'].iloc[0]
+        if pd.isna(summary['成交点位_USD']):
+            display(Markdown('**无法反算成交点位和份数。** 缺少有效成交价的成分：'
+                + '、'.join(summary['未成交成分']) + '。'))
+        else:
+            display(Markdown(f'**成交点位：{summary["成交点位_USD"]:,.8f}；'
+                f'成交份数：{summary["成交份数"]:,.0f} 份**\n\n'
+                f'股票实际成交金额：{summary["实际成交金额_USD"]:,.2f} USD；'
+                f'指数名义成交金额：{summary["指数名义成交金额_USD"]:,.2f} USD；'
+                f'名义金额减股票金额：{summary["名义与股票成交金额差_USD"]:,.2f} USD。'
+                f' {summary["反算状态"]}。逐股对冲偏差见成分反算表。'))
+            if '成交点位_KRW' in summary:
+                display(Markdown(f'**原币成交点位：{summary["成交点位_KRW"]:,.8f} KRW**；'
+                    f'股票实际成交金额：{summary["实际成交金额_KRW"]:,.2f} KRW。换算依据见回报换算表。'))
+    for path in result.files:
+        try: label = str(Path(path).relative_to(root))
+        except ValueError: label = str(path)
+        display(FileLink(label.replace('\\','/'),result_html_prefix='文件：',result_html_suffix='<br>'))
+    for name,table in list(result.tables.items())[:2]:
+        display(Markdown(f'**{name}**（共 {len(table)} 行，预览前 10 行；完整内容见输出文件）'))
+        display(table.head(10).style.format(precision=6,na_rep='—',escape='html'))
+
+
+if __name__=='__main__': generate(Path(__file__).resolve().parents[1])

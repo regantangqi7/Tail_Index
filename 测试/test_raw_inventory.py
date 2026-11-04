@@ -1,0 +1,74 @@
+from pathlib import Path
+from decimal import Decimal
+import tempfile
+import unittest
+from openpyxl import Workbook
+from tail_index.reports import load_reports
+
+ROOT=Path(__file__).resolve().parents[1]
+
+
+class RawInventoryTests(unittest.TestCase):
+    def fixtures(self,folder,amounts=(60,40),swaps=(('甲',100),)):
+        b=Workbook();s=b.active
+        s.append(['业务日期','委托序号','委托类型','证券代码','交易市场','委托方向','委托数量','成交数量','成交金额','备注','币种'])
+        for i,a in enumerate(amounts,1):s.append(['20261102',str(i),'报单委托','AAA','纳斯达克','买入',10,10,a,f'NU123_链接'.replace('链接',str(i)),'USD'])
+        b.save(folder/'境外现货委托明细20261102.xlsx');b.close()
+        b=Workbook();s=b.active;s.title='隔夜成交回报'
+        s.append(['代码','证券简称','交易方向','数量','成交均价','成交金额','交易对手'])
+        for client,a in swaps:s.append(['NU123','指数','买入',10,a/10,a,client])
+        b.save(folder/'副本跨境收益互换成交回报20261102_隔夜.xlsx');b.close()
+
+    def test_client_from_overnight_and_combined_notes_post_once_without_network(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t);self.fixtures(p)
+            d=load_reports(p,'20261102')
+        self.assertEqual(len(d.index_trades),1)
+        self.assertEqual(d.index_trades.iloc[0]['交易份数'],10)
+        self.assertEqual(set(d.stock_trades['客户名称']),{'甲'})
+        self.assertEqual(set(d.stock_trades['备注']),{'NU123_1','NU123_2'})
+        self.assertEqual(sum(d.stock_trades['交易金额']),100)
+
+    def test_multiple_clients_need_unique_partition_and_ambiguity_stops(self):
+        for amounts,swaps,ok in [((60,40),(('甲',60),('乙',40)),True),
+                                 ((50,50),(('甲',50),('乙',50)),False),
+                                 ((60,40),(('甲',200),),False)]:
+            with self.subTest(amounts=amounts),tempfile.TemporaryDirectory() as t:
+                p=Path(t);self.fixtures(p,amounts,swaps)
+                if ok:
+                    d=load_reports(p,'20261102')
+                    self.assertEqual(d.stock_trades['客户名称'].tolist(),['甲','乙'])
+                else:
+                    with self.assertRaisesRegex(ValueError,'匹配|唯一'):load_reports(p,'20261102')
+
+    def test_real_november_two_joins_to_authoritative_overnight(self):
+        d=load_reports(ROOT/'输入/成交回报','20261102',aliases={'盘京-盛信':'盘京-盛信+同魁'})
+        newest=d.index_trades.loc[d.index_trades['日期'].eq('2026-11-02')]
+        self.assertEqual(newest['交易份数'].tolist(),[Decimal(92248)])
+        self.assertEqual(newest['交易金额'].tolist(),[Decimal('92678807.3848')])
+        self.assertEqual(len(d.stock_trades.loc[d.stock_trades['日期'].eq('2026-11-02')]),8)
+
+    def test_raw_and_legacy_same_day_checked_but_not_double_counted(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t);self.fixtures(p)
+            b=Workbook();s=b.active
+            s.append(['业务日期','证券代码','委托方向','成交数量','成交金额','备注','客户名称'])
+            s.append(['20261102','AAA','买入',20,100,'NU123','甲'])
+            path=p/'定制指数成交回报_20261102.xlsx';b.save(path);b.close()
+            d=load_reports(p,'20261102');self.assertEqual(len(d.stock_trades),2)
+            from openpyxl import load_workbook
+            b=load_workbook(path);b.active['E2']=200;b.save(path);b.close()
+            with self.assertRaisesRegex(ValueError,'不一致'):load_reports(p,'20261102')
+
+    def test_actual_inventory_includes_november_three_sell_and_raw_audit(self):
+        from tail_index import api
+        with tempfile.TemporaryDirectory() as t:
+            r=api.inventory(ROOT,'20261103',output_dir=t)
+        quantities=r.tables['客户指数持仓'].set_index('指数代码')['指数份数']
+        self.assertEqual(quantities['NU119053'],92248)
+        self.assertEqual(quantities['SOLTEI6N'],26435)
+        self.assertIn('原始明细核对',r.tables)
+        self.assertEqual(len(r.tables['双回报核对'].tail(2)),2)
+
+
+if __name__=='__main__':unittest.main()
