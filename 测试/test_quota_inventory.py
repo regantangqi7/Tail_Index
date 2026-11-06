@@ -16,17 +16,29 @@ class QuotaInventoryTests(unittest.TestCase):
             '证券代码':['A','B','C'],'权重':[1.,1.,1.], '参考点位':[100.,100.,100.],
             '理论可用':[1e9,1e9,1e9]})
 
-    def test_each_msci_cap_independent_solactive_uncapped_and_floor(self):
-        out,checks=calculate_quota(self.components(),7,msci_indices=['M1','M2'],
-            occupied_cny={'M1':Decimal('100000001'),'M2':Decimal('510000000')})
+    def test_each_index_has_independent_provider_cap_and_integer_floor(self):
+        data = self.components()
+        data.loc[2, '理论可用'] = 4e9
+        data.loc[3] = ['S2','四','D',1.,100.,4e9]
+        data.loc[4] = ['S3','五','E',1.,100.,7000.]
+        out,checks=calculate_quota(data,7,msci_indices=['M1','M2'],solactive_indices=['S1','S2','S3'],
+            occupied_cny={'M1':Decimal('100000001'),'M2':Decimal('510000000'),
+                          'S1':Decimal('2500000001'),'S2':Decimal('3100000000'),'S3':Decimal(0)})
         r=out.set_index('指数代码')
         self.assertEqual(r.loc['M1','最大可做份数'],571428)
         self.assertLessEqual(r.loc['M1','最大可做金额（CNY）'],399999999)
         self.assertEqual(r.loc['M2','最大可做份数'],0)
-        self.assertEqual(r.loc['S1','最大可做份数'],1428571)
+        self.assertEqual(r.loc['S1','最大可做份数'],714285)
+        self.assertEqual(r.loc['S1','额度限制标的'],'Solactive指数总上限')
+        self.assertEqual(r.loc['S2','最大可做份数'],0)
+        self.assertEqual(r.loc['S3','最大可做份数'],10)
+        self.assertEqual(r.loc['S3','额度限制标的'],'E')
         c=checks.set_index('指数代码')
         self.assertEqual(c.loc['M1','MSCI剩余额度CNY'],399999999)
         self.assertEqual(c.loc['M2','MSCI剩余额度CNY'],0)
+        self.assertEqual(c.loc['S1','指数上限CNY'],3000000000)
+        self.assertEqual(c.loc['S1','指数剩余额度CNY'],499999999)
+        self.assertEqual(c.loc['S2','指数剩余额度CNY'],0)
         self.assertEqual(r.loc['M1','额度限制标的'],'MSCI指数总上限')
 
     def test_smaller_gams_capacity_remains_binding_and_missing_blocks(self):
@@ -67,6 +79,11 @@ class QuotaInventoryTests(unittest.TestCase):
         self.assertEqual(r['已占用成本CNY'],float(Decimal('92678807.3848')*7))
         self.assertEqual(r['MSCI剩余额度CNY'],0)
         self.assertEqual(result.tables['额度汇总'].set_index('指数代码').loc['NU119053','最大可做份数'],0)
+        solactive = result.tables['额度汇总'].set_index('指数代码').loc['SOLTEI6N']
+        expected_cost = Decimal('2301.52') * 26435 * 7
+        self.assertEqual(solactive['已占用成本CNY'],float(expected_cost))
+        self.assertEqual(solactive['指数上限CNY'],3000000000)
+        self.assertEqual(solactive['指数剩余额度CNY'],float(Decimal('3000000000')-expected_cost))
 
     def test_index_inventory_reads_overnight_only_and_preserves_final_units(self):
         from tail_index.quota import load_quota_inventory

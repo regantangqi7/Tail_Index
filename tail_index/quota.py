@@ -1,4 +1,4 @@
-"""日频篮子额度：GAMS剩余额度、MSCI总上限及隔夜指数成本库存。"""
+"""日频篮子额度：GAMS剩余额度、指数总上限及隔夜指数成本库存。"""
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import pandas as pd
 
 
 MSCI_CAP_CNY = Decimal('500000000')
+SOLACTIVE_CAP_CNY = Decimal('3000000000')
 
 
 def load_quota_inventory(root, as_of, codes, *, report_dir=''):
@@ -108,8 +109,9 @@ def match_gams(components, raw):
     relevant = relevant.rename(columns={'市场名称':'GAMS市场名称'})
     return left.merge(relevant[keys+['GAMS市场名称','理论可用']],on=keys,how='left',validate='many_to_one')
 
-def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices=(), occupied_cny=None):
-    """按指数代码独立计算完整篮子上限，返回主表及GAMS、MSCI总上限核对。"""
+def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices=(),
+                    solactive_indices=(), occupied_cny=None):
+    """按指数代码独立计算完整篮子上限，返回主表及GAMS、指数总上限核对。"""
     if not np.isfinite(usd_cny) or usd_cny <= 0:
         raise ValueError("USD/CNY必须为正的有限数")
     if missing_policy not in {"block", "zero"}:
@@ -117,12 +119,18 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
     if components.duplicated(["指数代码", "证券代码"]).any():
         raise ValueError("同一指数的成分股重复")
     output, checks = [], []
-    msci_indices=set(msci_indices)
-    occupied_cny={} if occupied_cny is None else occupied_cny
-    if msci_indices-set(occupied_cny): raise ValueError('MSCI指数缺少库存成本占用，不会默认按0')
+    msci_indices, solactive_indices = set(msci_indices), set(solactive_indices)
+    if msci_indices & solactive_indices:
+        raise ValueError('同一指数代码不能同时归属MSCI及Solactive')
+    index_caps = dict.fromkeys(msci_indices, ('MSCI', MSCI_CAP_CNY))
+    index_caps.update(dict.fromkeys(solactive_indices, ('Solactive', SOLACTIVE_CAP_CNY)))
+    occupied_cny = {} if occupied_cny is None else occupied_cny
+    missing_costs = index_caps.keys() - occupied_cny.keys()
+    if missing_costs:
+        raise ValueError(f'指数缺少库存成本占用：{sorted(missing_costs)}，不会默认按0')
     fx = Decimal(str(usd_cny))
     for index, group in components.groupby("指数代码", sort=False):
-        cap=MSCI_CAP_CNY if index in msci_indices else None
+        provider, cap = index_caps.get(index, (None, None))
         occupied=Decimal(str(occupied_cny[index])) if cap is not None else None
         if occupied is not None and (not occupied.is_finite() or occupied<0):
             raise ValueError(f'{index}库存占用必须为非负有限数')
@@ -173,7 +181,9 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
             minimum = min(unit_caps)
             gams_upper=float(minimum*basket_cny)
             gams_minimum=minimum
-            if remaining is not None: minimum=min(minimum,remaining/basket_cny)
+            index_minimum = remaining / basket_cny if remaining is not None else None
+            if index_minimum is not None:
+                minimum = min(minimum, index_minimum)
             units = int(minimum.to_integral_value(rounding=ROUND_FLOOR))
             usd_d = Decimal(units) * point
             usd,cny,upper = float(usd_d),float(Decimal(units)*basket_cny),float(minimum*basket_cny)
@@ -185,23 +195,28 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
             binding_quota = (float(amounts[0]) if len(set(amounts)) == 1 else
                              "；".join(f"{s}: {q:,.2f}" for s, q in zip(stocks, amounts)))
             gams_binding,gams_binding_quota=binding,binding_quota
-            if remaining is not None and remaining/basket_cny<=gams_minimum:
-                binding=('MSCI指数总上限' if remaining/basket_cny<gams_minimum else binding+'；MSCI指数总上限')
-                binding_quota=float(remaining)
+            if index_minimum is not None and index_minimum <= gams_minimum:
+                index_binding = f'{provider}指数总上限'
+                binding = index_binding if index_minimum < gams_minimum else f'{binding}；{index_binding}'
+                binding_quota = float(remaining)
         output.append([name, index, cny, usd, units, binding, binding_quota])
         checks.append({"指数代码": index, "指数名称": name, "状态": status,
                        "未取整CNY上限": upper, "限制成分股": gams_binding, "该标的额度": gams_binding_quota,
                        '最终额度限制':binding,
                        "缺失证券": "; ".join(absent), "参考点位": float(levels.iloc[0]),
-                       'GAMS篮子上限CNY':gams_upper,'MSCI上限CNY':float(cap) if cap is not None else np.nan,
+                       'GAMS篮子上限CNY':gams_upper,
+                       'MSCI上限CNY':float(cap) if provider=='MSCI' else np.nan,
                        '已占用成本CNY':float(occupied) if occupied is not None else np.nan,
-                       'MSCI剩余额度CNY':float(remaining) if remaining is not None else np.nan})
+                       'MSCI剩余额度CNY':float(remaining) if provider=='MSCI' else np.nan,
+                       '指数上限CNY':float(cap) if cap is not None else np.nan,
+                       '指数剩余额度CNY':float(remaining) if remaining is not None else np.nan})
     columns = ["指数名称", "指数代码", "最大可做金额（CNY）", "最大可做金额（USD）", "最大可做份数",
                "额度限制标的", "该标的额度"]
     result = pd.DataFrame(output, columns=columns)
     result["最大可做份数"] = result["最大可做份数"].astype("Int64")
     checks=pd.DataFrame(checks)
-    result=result.merge(checks[['指数代码','GAMS篮子上限CNY','MSCI上限CNY','已占用成本CNY','MSCI剩余额度CNY']],
+    result=result.merge(checks[['指数代码','GAMS篮子上限CNY','MSCI上限CNY','已占用成本CNY','MSCI剩余额度CNY',
+                                '指数上限CNY','指数剩余额度CNY']],
                         on='指数代码',validate='one_to_one')
     return result, checks
 

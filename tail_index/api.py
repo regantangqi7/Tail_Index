@@ -225,6 +225,7 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     raw['证券代码'] = raw['证券代码'].astype(str).str.strip().str.upper()
     loaded,sources = baskets(root,as_of,None,refresh_web)
     msci=[code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='msci']
+    solactive = [code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='solactive']
     index_trades,inventory_sources=load_quota_inventory(root,as_of,list(loaded),report_dir=report_dir)
     parts = []
     for code,basket in loaded.items():
@@ -258,7 +259,8 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     inventory_costs=remaining_index_costs(index_trades,fx['rate'])
     occupied=inventory_costs.groupby('指数代码')['已占用成本CNY'].sum().to_dict()
     table,checks = calculate_quota(components,fx['rate'],missing_policy,
-        msci_indices=msci,occupied_cny={code:occupied.get(code,Decimal(0)) for code in msci})
+        msci_indices=msci,solactive_indices=solactive,
+        occupied_cny={code:occupied.get(code,Decimal(0)) for code in [*msci,*solactive]})
     sources = pd.concat([sources,inventory_sources,pd.DataFrame([{'文件':source.name,'SHA256':sha256(source)}])],ignore_index=True)
     return finish(root,'额度_'+as_of,{'额度汇总':table,'限制标的核对':checks,'成分额度明细':components,
         '库存成本占用':inventory_costs,'指数成交流水':index_trades,
@@ -266,7 +268,8 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
         '人民币占用按股票本币参考价×本币/CNY汇率计算，韩股直接使用KRW/CNY；'
         '仅使用计算清单的每份股数和本币参考价格；非USD点位展示用本次汇率换算，不读取配套验证或开盘文件。每个指数独立测算完整篮子可新增份数，向下取整；'
         '各指数额度共享GAMS，不能将不同指数上限同时用满。使用最新汇率，Yahoo优先、彭博备用。'
-        '每个MSCI指数独立上限5亿元CNY；可新增额度取GAMS篮子上限与max(5亿元−未平仓成本占用,0)的较小值，再向下取整份数。'
+        '每个MSCI指数独立上限5亿元人民币，每个Solactive指数独立上限30亿元人民币。'
+        '可新增额度取GAMS篮子上限与max(指数上限−未平仓成本占用,0)的较小值，再向下取整份数。'
         '指数库存直接累计截至测算日全部正式隔夜回报，无需股票回报或先运行库存Notebook；成本按客户分别移动加权，'
         '按原USD成交金额计算，使用本次USD/CNY折算人民币，客户间多空成本取绝对值后加总，不互相抵销。'
         '平仓释放成本而非减去卖出收入；GAMS本身为成分股剩余额度，不再扣一次股票库存。'
