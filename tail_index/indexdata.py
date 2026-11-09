@@ -10,7 +10,8 @@ import urllib.parse
 import urllib.request
 
 SITE = 'https://laofish.synology.me:2611'
-PROVIDERS = ('msci', 'solactive')
+CORE_PROVIDERS = ('msci', 'solactive')
+PROVIDERS = (*CORE_PROVIDERS, 'ccx')
 
 
 def date_key(value):
@@ -106,7 +107,7 @@ def latest_file(directory, folder, prefixes, as_of):
     return selected[0]
 
 
-def discover_indices(directory, as_of, required_providers=PROVIDERS):
+def discover_indices(directory, as_of, required_providers=CORE_PROVIDERS):
     """计算清单文件按供应商和代码归并；历史版本不会增加指数数量。"""
     cutoff = date_key(as_of)
     groups = {}
@@ -128,7 +129,7 @@ def discover_indices(directory, as_of, required_providers=PROVIDERS):
     result = {}
     for (provider, code), folder in sorted(groups.items()):
         if code in result:
-            raise ValueError(f'两家供应商出现相同指数代码：{code}，请核对。')
+            raise ValueError(f'不同供应商出现相同指数代码：{code}，请核对。')
         selected = latest_file(directory, folder, code + '_指数计算清单_', cutoff)
         result[code] = dict(selected, provider=provider)
     return result

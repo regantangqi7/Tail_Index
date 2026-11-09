@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 from zipfile import ZipFile, ZIP_DEFLATED
 from zoneinfo import ZoneInfo
 
-from .indexdata import (SITE, cache_path, date_key, discover_indices, latest_file,
+from .indexdata import (SITE, cache_path, date_key, discover_indices,
                         login_website, read_directory, validate_csv_size)
 
 
@@ -92,4 +92,11 @@ def update_website(as_of,data_dir,*,session=None,site=SITE):
 
 def ensure_snapshot(data_dir,as_of,*,refresh=False):
     path = Path(data_dir)/(date_key(as_of)+'.zip')
-    return update_website(as_of,data_dir) if refresh or not path.exists() else open_snapshot(data_dir,as_of)
+    if refresh or not path.exists():
+        return update_website(as_of,data_dir)
+    snapshot = open_snapshot(data_dir,as_of)
+    selected = discover_indices(snapshot.directory,as_of,required_providers=())
+    # 旧程序已保存网站目录，但可能未下载新支持的供应商清单。
+    if any(item['path'] not in snapshot.records for item in selected.values()):
+        return update_website(as_of,data_dir)
+    return snapshot

@@ -199,6 +199,14 @@ def load_index_basket(index_code, as_of, website_dir):
     original=pd.read_csv(io.BytesIO(raw),encoding='utf-8-sig')
     required={'证券代码','证券简称','清单股数','调整后开盘参考价'}
     if not required.issubset(original): raise ValueError(f'{index_code}计算清单缺少字段：{sorted(required-set(original))}')
+    if item['provider'] == 'ccx':
+        original['源证券代码'] = original['证券代码']
+        tickers = original['证券代码'].astype('string').str.strip().str.upper()
+        symbols = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*)\.O$', expand=False)
+        if symbols.isna().any():
+            unsupported = tickers.loc[symbols.isna()].tolist()
+            raise ValueError(f'{index_code}清单存在尚未映射的CCX证券代码：{unsupported}')
+        original['证券代码'] = symbols + ' UW Equity'
     basket,exits=active_basket(original,index_code)
     currencies=[]
     for _,row in basket.iterrows():

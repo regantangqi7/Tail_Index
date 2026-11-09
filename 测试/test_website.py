@@ -36,6 +36,37 @@ class Session:
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_existing_snapshot_fetches_new_ccx_basket_and_normalizes_tickers(self):
+        from tail_index.index_reference import load_index_basket
+        from tail_index.website import ensure_snapshot, required_files
+
+        session = Session()
+        item, _ = source('CCX/AugmentedData/csv/指数计算清单', 'CCX45451_指数计算清单_20261023.csv')
+        raw = ('证券代码,证券简称,清单股数,调整后开盘参考价,汇率\n'
+               'MU.O,美光,2,100,6.66735\n').encode('utf-8')
+        item['size'] = len(raw)
+        session.directory['files'].append(item)
+        session.files[item['path']] = raw
+        with tempfile.TemporaryDirectory() as folder:
+            def old_files(directory, as_of):
+                return [entry for entry in required_files(directory, as_of)
+                        if not entry['path'].startswith('CCX/')]
+
+            with patch('tail_index.website.required_files', side_effect=old_files):
+                old = update_website('20261026', folder, session=session)
+            self.assertNotIn(item['path'], old.records)
+
+            with patch('tail_index.website.login_website', return_value=session) as login:
+                current = ensure_snapshot(folder, '20261026')
+            login.assert_called_once()
+            self.assertIn(item['path'], current.records)
+            basket, date, _ = load_index_basket('CCX45451', '20261026', folder)
+            self.assertEqual(date, '20261023')
+            self.assertEqual(basket.attrs['校验口径']['供应商'], 'ccx')
+            self.assertEqual(basket.iloc[0]['证券代码'], 'MU UW Equity')
+            self.assertEqual(basket.iloc[0]['源证券代码'], 'MU.O')
+            self.assertEqual(basket.iloc[0]['调整后开盘参考价_USD'], 100)
+
     def test_only_calculation_baskets_are_required(self):
         session=Session()
         session.directory['files']=[r for r in session.directory['files'] if '指数计算清单验证' not in r['dir'] and 'ConstituentWeight' not in r['dir'] and '/opening' not in r['dir']]
