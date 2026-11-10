@@ -41,6 +41,41 @@ class RawInventoryTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError,'匹配|唯一'):load_reports(p,'20261102')
 
+    def test_hedge_correction_posts_actual_stock_sides_and_only_official_index_fill(self):
+        from openpyxl import load_workbook
+        from tail_index.holdings import build_holdings
+        from tail_index.quota import load_quota_inventory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.fixtures(folder, amounts=(120,))
+            path = folder/'境外现货委托明细20261102.xlsx'
+            book = load_workbook(path)
+            book.active.append(['20261102','2','报单委托','AAA','纳斯达克','卖出',2,2,20,'NU123_1','USD'])
+            book.save(path)
+            book.close()
+
+            reports = load_reports(folder, '20261102')
+            self.assertEqual(reports.index_trades['买卖方向'].tolist(), ['买入'])
+            self.assertEqual(reports.index_trades['交易份数'].tolist(), [10])
+            self.assertEqual(reports.stock_trades['买卖方向'].tolist(), ['买入', '卖出'])
+            self.assertEqual(reports.stock_trades['交易金额'].tolist(), [120, 20])
+            holding = build_holdings(reports)['客户指数股票持仓'].iloc[0]
+            self.assertEqual(holding['证券数量'], 8)
+            self.assertEqual(reports.checks.iloc[0]['股票金额USD'], 100)
+            self.assertIn('净额', reports.checks.iloc[0]['匹配依据'])
+            quota_trades, _ = load_quota_inventory(folder, '20261102', ['NU123'], report_dir=str(folder))
+            self.assertEqual(quota_trades['交易份数'].tolist(), [10])
+
+            book = load_workbook(path)
+            book.active['J3'] = 'NU123_2'
+            book.save(path)
+            book.close()
+            with self.assertRaisesRegex(ValueError, '备注|配对|对冲'):
+                load_reports(folder, '20261102')
+            with self.assertRaisesRegex(ValueError, '备注|配对|对冲'):
+                load_quota_inventory(folder, '20261102', ['NU123'], report_dir=str(folder))
+
     def test_real_november_two_joins_to_authoritative_overnight(self):
         d=load_reports(ROOT/'输入/成交回报','20261102',aliases={'盘京-盛信':'盘京-盛信+同魁'})
         newest=d.index_trades.loc[d.index_trades['日期'].eq('2026-11-02')]

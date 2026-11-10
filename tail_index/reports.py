@@ -126,7 +126,7 @@ def execution_dates(row, business_day, label):
     return {**output,'交易日':actual,'市场时区':zone,'日期依据':'实际北京时间转市场当地时间（自动冬夏令时）'}
 
 
-def raw_execution_rows(path, business_day, known_codes, currency='USD'):
+def raw_execution_rows(path, business_day, known_codes, currency='USD', *, source_rows=None):
     """原始委托快照只取当日成交字段；无客户，不推断客户或读累计成交。"""
     required = {'业务日期','委托序号','委托类型','证券代码','交易市场','委托方向',
                 '委托数量','成交数量','成交金额','备注','币种'}
@@ -138,7 +138,8 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD'):
             raise ValueError(f'{label}缺少有效数值') from exc
         if not value.is_finite() or value<0: raise ValueError(f'{label}必须为非负有限数')
         return value
-    for n,row in rows(path):
+    records = rows(path) if source_rows is None else source_rows
+    for n,row in records:
         label=f'{path.name}!{n}'
         if not required.issubset(row): raise ValueError(f'{label}缺少原始委托明细字段：{sorted(required-set(row))}')
         remark=str(row.get('备注') or '').strip().upper()
@@ -190,6 +191,8 @@ def match_basis(stock_amount, row, label):
     新订单向下取整，允许股票金额比互换金额多不足一份；已存在的四舍五入
     成交也可比互换金额少至多半份。仅整数互换数量可使用该规则，且必须唯一。
     """
+    if stock_amount <= 0:
+        return ''
     difference = stock_amount-number(row['成交金额'],label+'成交金额')
     if abs(difference)<=Decimal('.01'):
         return '金额一致（差额不超过0.01 USD）'
@@ -247,10 +250,38 @@ def load_index_reports(folder, cutoff_date, codes, *, aliases=None):
     return pd.DataFrame(output,columns=INDEX_COLUMNS+['源文件','源行','原交易对手','原交易方向']),pd.DataFrame(sources)
 
 
+def stock_amount_in_direction(stock, direction):
+    """按隔夜成交方向计算现货净额，同时保留流水中的实际方向及原金额。"""
+    return sum((amount if side == direction else -amount
+                for side, amount in zip(stock['买卖方向'], stock['交易金额'])), Decimal(0))
+
+
 def raw_inventory_groups(stock, relevant, aliases, label):
     """整笔备注唯一分配到隔夜行；不按金额比例拆股，也不按行顺序猜客户。"""
+    pairing_direction = stock['买卖方向'].copy()
+    for code, fills in stock.groupby('指数代码', sort=False):
+        official_sides = {row['交易方向'] for row in relevant.values()
+                          if str(row['代码']).strip().upper().removesuffix(' INDEX') == code}
+        if len(official_sides) != 1 or fills['买卖方向'].nunique() != 2:
+            continue
+        side = next(iter(official_sides))
+        for (remark, ticker), legs in fills.groupby(['备注', '证券代码'], sort=False):
+            original = legs.loc[legs['买卖方向'].eq(side)]
+            correction = legs.loc[legs['买卖方向'].ne(side)]
+            if correction.empty:
+                continue
+            if original.empty or correction['交易数量'].sum() > original['交易数量'].sum():
+                raise ValueError(f'{label}/{code}/{remark}/{ticker}反向对冲缺少同备注同证券的原成交或超过原成交股数')
+            if {'首次成交时间_北京时间', '末次成交时间_北京时间'}.issubset(legs):
+                follows = correction['首次成交时间_北京时间'].min() >= original['末次成交时间_北京时间'].max()
+            else:
+                follows = correction['源行'].min() > original['源行'].max()
+            if not follows:
+                raise ValueError(f'{label}/{code}/{remark}/{ticker}无法确认反向对冲发生于原成交之后')
+        pairing_direction.loc[fills.index] = side
+
     output=[]
-    for (code,side),group in stock.groupby(['指数代码','买卖方向'],sort=False):
+    for (code,side),group in stock.groupby(['指数代码',pairing_direction],sort=False):
         batches=list(group.groupby('备注',sort=False))
         swaps=[(n,r) for n,r in relevant.items() if str(r['代码']).strip().upper().removesuffix(' INDEX')==code
                and r['交易方向']==side]
@@ -258,7 +289,7 @@ def raw_inventory_groups(stock, relevant, aliases, label):
         if len(batches)>16 and len(swaps)>1:
             raise ValueError(f'{label}/{code}分笔过多，无法唯一自动匹配，请按客户拆分文件或提供带客户的股票回报')
         full=(1<<len(batches))-1
-        amounts=[sum(g['交易金额'],Decimal(0)) for _,g in batches]
+        amounts=[stock_amount_in_direction(g,side) for _,g in batches]
         choices=[]
         for n,r in swaps:
             masks=[full] if len(swaps)==1 else range(1,full+1)
@@ -380,7 +411,7 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 groups.append(((client,code,'；'.join(notes),direction),combined))
         for key, group in groups:
             client, code, remark, direction = key
-            amount = sum(group['交易金额'], Decimal(0))
+            amount = stock_amount_in_direction(group,direction)
             candidates = []
             for n,row in relevant.items():
                 if is_raw and assigned[key]!=n:continue
@@ -394,6 +425,8 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 raise ValueError(f'{business_day}/{client}/{remark}互换匹配{len(candidates)}行，'
                     '请检查客户映射、方向、分笔及金额差额；整数份数仅允许向下取整不足一份或四舍五入半份的差额，禁止猜测多义匹配')
             n,basis = candidates[0]
+            if group['买卖方向'].ne(direction).any():
+                basis = '同备注反向对冲净额；' + basis
             if n in used: raise ValueError('同一互换行匹配多个股票成交组，需在回报中明确分笔')
             used.add(n)
             row = relevant[n]
@@ -407,12 +440,14 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                                 源文件=swap_path.name,源行=n,备注=remark,原交易对手=str(row['交易对手']).strip(),
                                 原交易方向=row['原交易方向']))
             for _,r in group.iterrows():
-                securities.append(dict(zip(STOCK_COLUMNS,[r['日期'],client,name,code,r['证券代码'],direction,
+                securities.append(dict(zip(STOCK_COLUMNS,[r['日期'],client,name,code,r['证券代码'],r['买卖方向'],
                     r['交易数量'],r['交易金额']/r['交易数量'],r['交易金额'],identifier+'-R'+str(r['源行']),identifier]),
                     源文件=stock_path.name,源行=int(r['源行']),备注=r['备注'],
                     **{k:r[k] for k in r.index if k in {'交易日','日期依据','市场时区'} or k.endswith(('_北京时间','_市场'))}))
             checks.append({'日期':group.iloc[0]['日期'],'客户名称':client,'指数代码':code,'备注':remark,
                 '方向':direction,'匹配依据':basis,'股票金额USD':amount,'互换金额USD':swap_amount,'金额差额USD':amount-swap_amount,
+                '股票买入金额USD':sum(group.loc[group['买卖方向'].eq('买入'),'交易金额'],Decimal(0)),
+                '股票卖出金额USD':sum(group.loc[group['买卖方向'].eq('卖出'),'交易金额'],Decimal(0)),
                 '金额差额折合份数':(amount-swap_amount)/price,
                 '源指数份数':qty,'源成交点位':price,'数量乘点位与金额差额USD':qty*price-swap_amount,
                 '股票行数':len(group),'互换源行':n,'客户归属依据':'隔夜回报唯一金额配对' if is_raw else '股票回报客户与隔夜映射',

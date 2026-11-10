@@ -30,7 +30,10 @@ class TradeDateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'跨.*交易日|多个交易日'):execution_dates(row,'20261103','测试')
 
     def test_inventory_auto_latest_and_explicit_cutoff_are_separate(self):
-        with tempfile.TemporaryDirectory() as tmp, patch('tail_index.api.datetime', wraps=datetime) as clock:
+        history = api.reports(ROOT, '20261103')
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch('tail_index.api.datetime', wraps=datetime) as clock, \
+             patch('tail_index.api.reports', return_value=history):
             clock.now.return_value = datetime(2026, 11, 4, tzinfo=ZoneInfo('Asia/Taipei'))
             auto=api.inventory(ROOT,None,output_dir=tmp)
             manual=api.inventory(ROOT,'20261104',output_dir=tmp)
