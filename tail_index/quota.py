@@ -7,8 +7,9 @@ import numpy as np
 import pandas as pd
 
 
-MSCI_CAP_CNY = Decimal('500000000')
+MSCI_CAP_CNY = Decimal('1500000000')
 SOLACTIVE_CAP_CNY = Decimal('3000000000')
+CCX_CAP_CNY = Decimal('3000000000')
 
 
 def load_quota_inventory(root, as_of, codes, *, report_dir=''):
@@ -110,7 +111,7 @@ def match_gams(components, raw):
     return left.merge(relevant[keys+['GAMS市场名称','理论可用']],on=keys,how='left',validate='many_to_one')
 
 def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices=(),
-                    solactive_indices=(), occupied_cny=None):
+                    solactive_indices=(), ccx_indices=(), occupied_cny=None):
     """按指数代码独立计算完整篮子上限，返回主表及GAMS、指数总上限核对。"""
     if not np.isfinite(usd_cny) or usd_cny <= 0:
         raise ValueError("USD/CNY必须为正的有限数")
@@ -119,11 +120,16 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
     if components.duplicated(["指数代码", "证券代码"]).any():
         raise ValueError("同一指数的成分股重复")
     output, checks = [], []
-    msci_indices, solactive_indices = set(msci_indices), set(solactive_indices)
-    if msci_indices & solactive_indices:
-        raise ValueError('同一指数代码不能同时归属MSCI及Solactive')
-    index_caps = dict.fromkeys(msci_indices, ('MSCI', MSCI_CAP_CNY))
-    index_caps.update(dict.fromkeys(solactive_indices, ('Solactive', SOLACTIVE_CAP_CNY)))
+    index_caps = {}
+    for indices, provider, cap in (
+        (msci_indices, 'MSCI', MSCI_CAP_CNY),
+        (solactive_indices, 'Solactive', SOLACTIVE_CAP_CNY),
+        (ccx_indices, 'CCX', CCX_CAP_CNY),
+    ):
+        codes = set(indices)
+        if codes.intersection(index_caps):
+            raise ValueError('同一指数代码只能归属一家供应商')
+        index_caps.update(dict.fromkeys(codes, (provider, cap)))
     occupied_cny = {} if occupied_cny is None else occupied_cny
     missing_costs = index_caps.keys() - occupied_cny.keys()
     if missing_costs:

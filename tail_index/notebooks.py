@@ -54,7 +54,7 @@ BBG_PORT = 8194
 OUTPUT_DIR = "输出"
 ''',
      'api.orders(ROOT, AS_OF, INDEX_CODE, INPUT_TYPE, VALUE, currency=CURRENCY, side=SIDE, price_type=PRICE_TYPE, short_sell=SHORT_SELL, index_name=INDEX_NAME, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
-    ('04_额度测算', '逐股匹配GAMS。每个MSCI指数独立上限5亿元，每个Solactive指数独立上限30亿元，均读取隔夜回报扣减未平仓成本。CCX按GAMS篮子额度测算。',
+    ('04_额度测算', '逐股匹配GAMS。每个MSCI指数独立上限15亿元，每个Solactive或CCX指数独立上限30亿元，均读取隔夜回报扣减未平仓成本。',
 '''AS_OF = None                   # 自动使用台北当天；历史日可填YYYYMMDD
 GAMS_FILE = ""                 # 留空读取 输入/GAMS/GAMS风控额度_日期.xlsx
 REPORT_DIR = "输入/成交回报"      # 累计全部历史隔夜回报；不要求股票回报
