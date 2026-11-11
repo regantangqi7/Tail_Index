@@ -299,8 +299,10 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
         from .website import ensure_snapshot
         from .indexdata import discover_indices
         snapshot=ensure_snapshot(Path(root)/'缓存/网站',date,refresh=refresh_web)
-        known=discover_indices(snapshot.directory,date,required_providers=())
-        stocks,audit=raw_execution_rows(source,date,known,report_currency)
+        expired = []
+        known=discover_indices(snapshot.directory,date,required_providers=(),exclude_stale=True,excluded=expired)
+        known_codes = set(known) | {record['指数代码'] for record in expired}
+        stocks,audit=raw_execution_rows(source,date,known_codes,report_currency)
         if stocks.empty: raise ValueError('原始委托明细中没有可反算的指数实际成交，请核对备注和成交数量')
     else:
         stocks = stock_rows(source,date)
@@ -329,12 +331,13 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
         '原始委托分笔按指数、备注、方向，不要求客户；同指数同方向同备注视为同一笔，不同客户需用不同分笔号。'
         '旧格式含客户的股票回报继续按客户、指数、备注、方向分笔；'
         '指数汇总按指数及方向合并全部客户的股票金额和股数，重算逐股加权均价后合成点位。'
-        '买卖分开，成交份数按总金额/点位四舍五入（0.5进1）；缺少成分成交价时点位和份数留空。'
+        '同批先成交后回补按净股数及净金额合成每股均价，原始买卖金额另列。不同备注的买卖分别汇总。'
+        '成交份数按净金额/点位四舍五入（0.5进1）；缺少成分成交价时点位和份数留空。'
         '不推断原委托完成情况，不写正式库存。',output_dir)
 
 
 def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',report_fx_to_usd=None,output_dir=''):
-    from .fills import infer_index_price
+    from .fills import infer_index_price,prepare_inverse_trades
     from .index_reference import positive_decimal
     required(report_file,'股票回报 REPORT_FILE'); required(order_record,'原单记录 ORDER_RECORD')
     required(remark,'成交备注 REMARK'); required(client,'库存客户 CLIENT')
@@ -367,6 +370,8 @@ def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',
     stocks = stock_rows(source,date)
     selected = stocks.loc[stocks['备注'].eq(remark.upper())&stocks['客户名称'].eq(client)]
     if selected.empty: raise ValueError('未找到该备注和客户的股票成交')
+    raw_selected = selected.copy()
+    selected = prepare_inverse_trades(selected)
     if set(selected['指数代码'])!={record['指数代码']} or set(selected['买卖方向'])!={record['方向']}:
         raise ValueError('成交指数或方向与原单不同')
     basket = pd.DataFrame(record['成分明细'])
@@ -391,7 +396,7 @@ def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',
             detail[key] *= float(rate)
     summary.update(指数代码=record['指数代码'],备注=remark,客户名称=client)
     return finish(root,f'成交反算_{record["指数代码"]}_{date}_{uuid4().hex[:6]}',
-        {'反算结果':pd.DataFrame([summary]),'成分反算':detail,
+        {'反算结果':pd.DataFrame([summary]),'成分反算':detail,'已采用成交':raw_selected,
          '回报换算':pd.DataFrame([{'回报金额币种':report_currency,'换算汇率_USD每原币':rate,'换算依据':fx_basis}]),
          '来源文件':pd.DataFrame([
             {'文件':source.name,'SHA256':sha256(source)},{'文件':path.name,'SHA256':sha256(path)}])},

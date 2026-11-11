@@ -256,6 +256,24 @@ def stock_amount_in_direction(stock, direction):
                 for side, amount in zip(stock['买卖方向'], stock['交易金额'])), Decimal(0))
 
 
+def validate_hedge_correction(fills, side, label):
+    """校验同批反向成交的证券、股数及先后关系。"""
+    code = str(fills.iloc[0]["指数代码"])
+    for (remark, ticker), legs in fills.groupby(['备注', '证券代码'], sort=False):
+        original = legs.loc[legs['买卖方向'].eq(side)]
+        correction = legs.loc[legs['买卖方向'].ne(side)]
+        if correction.empty:
+            continue
+        if original.empty or correction['交易数量'].sum() > original['交易数量'].sum():
+            raise ValueError(f'{label}/{code}/{remark}/{ticker}反向对冲缺少同备注同证券的原成交或超过原成交股数')
+        if {'首次成交时间_北京时间', '末次成交时间_北京时间'}.issubset(legs):
+            follows = correction['首次成交时间_北京时间'].min() >= original['末次成交时间_北京时间'].max()
+        else:
+            follows = correction['源行'].min() > original['源行'].max()
+        if not follows:
+            raise ValueError(f'{label}/{code}/{remark}/{ticker}无法确认反向对冲发生于原成交之后')
+
+
 def raw_inventory_groups(stock, relevant, aliases, label):
     """整笔备注唯一分配到隔夜行；不按金额比例拆股，也不按行顺序猜客户。"""
     pairing_direction = stock['买卖方向'].copy()
@@ -265,19 +283,7 @@ def raw_inventory_groups(stock, relevant, aliases, label):
         if len(official_sides) != 1 or fills['买卖方向'].nunique() != 2:
             continue
         side = next(iter(official_sides))
-        for (remark, ticker), legs in fills.groupby(['备注', '证券代码'], sort=False):
-            original = legs.loc[legs['买卖方向'].eq(side)]
-            correction = legs.loc[legs['买卖方向'].ne(side)]
-            if correction.empty:
-                continue
-            if original.empty or correction['交易数量'].sum() > original['交易数量'].sum():
-                raise ValueError(f'{label}/{code}/{remark}/{ticker}反向对冲缺少同备注同证券的原成交或超过原成交股数')
-            if {'首次成交时间_北京时间', '末次成交时间_北京时间'}.issubset(legs):
-                follows = correction['首次成交时间_北京时间'].min() >= original['末次成交时间_北京时间'].max()
-            else:
-                follows = correction['源行'].min() > original['源行'].max()
-            if not follows:
-                raise ValueError(f'{label}/{code}/{remark}/{ticker}无法确认反向对冲发生于原成交之后')
+        validate_hedge_correction(fills, side, label)
         pairing_direction.loc[fills.index] = side
 
     output=[]

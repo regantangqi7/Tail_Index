@@ -102,8 +102,44 @@ def infer_index_price(fills, basket, locked_units=None):
     return detail,summary
 
 
+def prepare_inverse_trades(stocks):
+    """同批回补按实际净股数、净金额反算，独立备注分别保留方向。"""
+    from .reports import stock_amount_in_direction, validate_hedge_correction
+    stocks = stocks.copy()
+    for side in ('买入','卖出'):
+        stocks[f'原始{side}金额_USD'] = stocks['交易金额'].where(stocks['买卖方向'].eq(side), Decimal(0))
+    stocks['对冲回补已净额处理'] = False
+    keys = (['客户名称'] if '客户名称' in stocks else []) + ['指数代码','备注']
+    output = []
+    for key, group in stocks.groupby(keys,sort=False):
+        if group['买卖方向'].nunique() == 1:
+            output.append(group)
+            continue
+        order = '首次成交时间_北京时间' if '首次成交时间_北京时间' in group else '源行'
+        if order not in group:
+            raise ValueError(f'{key}同批买卖缺少成交时间或源行，无法确认对冲回补方向')
+        side = group.sort_values(order,kind='stable').iloc[0]['买卖方向']
+        validate_hedge_correction(group,side,str(key))
+        net_rows = []
+        for ticker, legs in group.groupby('证券代码',sort=False):
+            quantity = sum((qty if direction==side else -qty
+                            for qty,direction in zip(legs['交易数量'],legs['买卖方向'])),Decimal(0))
+            amount = stock_amount_in_direction(legs,side)
+            if quantity <= 0 or amount <= 0:
+                raise ValueError(f'{key}/{ticker}回补后净股数或净金额非正，无法反算该股均价，请核对成交批次')
+            row = legs.iloc[0].to_dict()
+            row.update({'买卖方向':side,'交易数量':quantity,'交易金额':amount,'对冲回补已净额处理':True})
+            for direction in ('买入','卖出'):
+                column = f'原始{direction}金额_USD'
+                row[column] = sum(legs[column],Decimal(0))
+            net_rows.append(row)
+        output.append(pd.DataFrame(net_rows))
+    return pd.concat(output,ignore_index=True)
+
+
 def infer_report_groups(stocks, baskets):
     """按指数/备注/方向分笔，含客户列时另分客户；汇总重算逐股VWAP。"""
+    stocks = prepare_inverse_trades(stocks)
     batches,totals,details = [],[],[]
     batch_keys=(['客户名称'] if '客户名称' in stocks else [])+['指数代码','备注','买卖方向']
     for level,keys,target in [('分笔',batch_keys,batches),
@@ -138,6 +174,10 @@ def infer_report_groups(stocks, baskets):
             # 股票回报不含原委托量，不能以接口数量上界推断委托完成情况。
             for field in ('原委托全部成交','原计划指数份数','成交与计划份数差'):
                 summary.pop(field,None)
+            summary['对冲回补已净额处理'] = bool(group['对冲回补已净额处理'].any())
+            for side in ('买入','卖出'):
+                column = f'原始{side}金额_USD'
+                summary[column] = sum(group[column],Decimal(0))
             target.append({**labels,'清单日期':baskets[code].attrs.get('清单日期',''),**summary})
             for field,value in {'层级':level,**labels}.items(): detail[field] = value
             details.append(detail)
