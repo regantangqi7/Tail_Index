@@ -77,10 +77,11 @@ def baskets(root,as_of,codes=None,refresh=False):
     from .index_reference import load_index_basket
     folder = Path(root)/'缓存/网站'
     snapshot = ensure_snapshot(folder,as_of,refresh=refresh)
-    available = discover_indices(snapshot.directory,as_of,required_providers=())
+    excluded = []
+    available = discover_indices(snapshot.directory,as_of,required_providers=(),exclude_stale=True,excluded=excluded)
     requested = list(available) if codes is None else list(codes)
     if not requested: raise ValueError('没有需要读取的指数')
-    output,records = {},[]
+    output,records = {},list(excluded) if codes is None else []
     for code in requested:
         basket,date,sources = load_index_basket(code,as_of,folder)
         basket.attrs['清单日期'] = date
@@ -262,11 +263,16 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     table,checks = calculate_quota(components,fx['rate'],missing_policy,
         msci_indices=msci,solactive_indices=solactive,ccx_indices=ccx,
         occupied_cny={code:occupied.get(code,Decimal(0)) for code in [*msci,*solactive,*ccx]})
+    exclusion_columns = ['指数代码','供应商','清单日期','测算日期','过期天数','剔除原因','文件']
+    exclusions = pd.DataFrame(columns=exclusion_columns)
+    if '剔除原因' in sources:
+        exclusions = sources.loc[sources['剔除原因'].notna(),exclusion_columns].copy()
     sources = pd.concat([sources,inventory_sources,pd.DataFrame([{'文件':source.name,'SHA256':sha256(source)}])],ignore_index=True)
     return finish(root,'额度_'+as_of,{'额度汇总':table,'限制标的核对':checks,'成分额度明细':components,
-        '库存成本占用':inventory_costs,'指数成交流水':index_trades,
+        '库存成本占用':inventory_costs,'指数成交流水':index_trades,'过期指数剔除':exclusions,
         '汇率':pd.DataFrame(fx_records),'来源文件':sources},'全部指数按成分证券代码及市场匹配GAMS；'
         '人民币占用按股票本币参考价×本币/CNY汇率计算，韩股直接使用KRW/CNY；'
+        '最新清单距测算日超过7个自然日的指数自动剔除，明细列于过期指数剔除表。'
         '仅使用计算清单的每份股数和本币参考价格；非USD点位展示用本次汇率换算，不读取配套验证或开盘文件。每个指数独立测算完整篮子可新增份数，向下取整；'
         '各指数额度共享GAMS，不能将不同指数上限同时用满。使用最新汇率，Yahoo优先、彭博备用。'
         '每个MSCI指数独立上限15亿元人民币，每个Solactive或CCX指数独立上限30亿元人民币。'

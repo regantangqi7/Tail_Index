@@ -15,7 +15,7 @@ from .indexdata import (SITE, cache_path, date_key, discover_indices,
 
 def required_files(directory, as_of):
     # 清单股数由用户确认直接采用，不再下载验证、收益类型或开盘配套文件。
-    return list(discover_indices(directory,as_of).values())
+    return list(discover_indices(directory,as_of,exclude_stale=True).values())
 
 
 class WebsiteSnapshot:
@@ -95,7 +95,7 @@ def ensure_snapshot(data_dir,as_of,*,refresh=False):
     if refresh or not path.exists():
         return update_website(as_of,data_dir)
     snapshot = open_snapshot(data_dir,as_of)
-    selected = discover_indices(snapshot.directory,as_of,required_providers=())
+    selected = discover_indices(snapshot.directory,as_of,required_providers=(),exclude_stale=True)
     # 旧程序已保存网站目录，但可能未下载新支持的供应商清单。
     if any(item['path'] not in snapshot.records for item in selected.values()):
         return update_website(as_of,data_dir)

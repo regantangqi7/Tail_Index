@@ -193,8 +193,13 @@ def load_index_basket(index_code, as_of, website_dir):
     """直接采用计算清单每份股数及本币价格，不依赖配套验证文件。"""
     from .quota import security_market_group
     snapshot=open_snapshot(website_dir,as_of)
-    available=discover_indices(snapshot.directory,as_of,required_providers=())
-    if index_code not in available: raise ValueError(f'网站没有该指数：{index_code}')
+    excluded = []
+    available=discover_indices(snapshot.directory,as_of,required_providers=(),exclude_stale=True,excluded=excluded)
+    if index_code not in available:
+        for record in excluded:
+            if record['指数代码'] == index_code:
+                raise ValueError(f'{index_code}清单已过期：{record["剔除原因"]}')
+        raise ValueError(f'网站没有该指数：{index_code}')
     item=available[index_code];raw=snapshot.read(item)
     original=pd.read_csv(io.BytesIO(raw),encoding='utf-8-sig')
     required={'证券代码','证券简称','清单股数','调整后开盘参考价'}

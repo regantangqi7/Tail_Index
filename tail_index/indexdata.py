@@ -78,6 +78,13 @@ def validate_csv_size(raw, expected, name):
         raise ValueError(f'文件大小与网站目录不符：{name}，目录{expected}，实际{len(raw)}')
 
 
+class StaleMaterialError(ValueError):
+    def __init__(self, item, age):
+        self.item = item
+        self.age = age
+        super().__init__(f'材料过旧，超过7日：{item["path"]}')
+
+
 def latest_file(directory, folder, prefixes, as_of):
     """在精确目录内取不晚于目标日的最新文件；重名、过旧、路径不符均停止。"""
     cutoff = date_key(as_of)
@@ -103,11 +110,11 @@ def latest_file(directory, folder, prefixes, as_of):
         raise ValueError(f'同日源文件不唯一：{folder}/{prefixes}，请先核对。')
     age = (datetime.strptime(cutoff, '%Y%m%d') - datetime.strptime(latest, '%Y%m%d')).days
     if age > 7:
-        raise ValueError(f'材料过旧，超过7日：{selected[0]["path"]}')
+        raise StaleMaterialError(selected[0], age)
     return selected[0]
 
 
-def discover_indices(directory, as_of, required_providers=CORE_PROVIDERS):
+def discover_indices(directory, as_of, required_providers=CORE_PROVIDERS, *, exclude_stale=False, excluded=None):
     """计算清单文件按供应商和代码归并；历史版本不会增加指数数量。"""
     cutoff = date_key(as_of)
     groups = {}
@@ -127,9 +134,20 @@ def discover_indices(directory, as_of, required_providers=CORE_PROVIDERS):
         if provider not in found:
             raise ValueError(f'网站目录缺少{provider}截至测算日的指数计算清单。')
     result = {}
+    seen = set()
     for (provider, code), folder in sorted(groups.items()):
-        if code in result:
+        if code in seen:
             raise ValueError(f'不同供应商出现相同指数代码：{code}，请核对。')
-        selected = latest_file(directory, folder, code + '_指数计算清单_', cutoff)
+        seen.add(code)
+        try:
+            selected = latest_file(directory, folder, code + '_指数计算清单_', cutoff)
+        except StaleMaterialError as error:
+            if not exclude_stale:
+                raise
+            if excluded is not None:
+                excluded.append({'指数代码':code,'供应商':provider,'清单日期':error.item['date'],
+                                 '测算日期':cutoff,'过期天数':error.age,
+                                 '剔除原因':str(error),'文件':error.item['path']})
+            continue
         result[code] = dict(selected, provider=provider)
     return result

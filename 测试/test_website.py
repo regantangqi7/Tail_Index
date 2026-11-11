@@ -36,6 +36,33 @@ class Session:
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_stale_baskets_are_excluded_but_seven_day_boundary_is_kept(self):
+        from tail_index.indexdata import discover_indices
+        session = Session()
+        for code, date in [('C','20261024'), ('A','20261031'), ('B','20261031')]:
+            provider = 'Solactive' if code == 'B' else 'MSCI'
+            item, raw = source(provider+'/AugmentedData/csv/指数计算清单', f'{code}_指数计算清单_{date}.csv')
+            item['date'] = date
+            session.directory['files'].append(item)
+            session.files[item['path']] = raw
+        item, raw = source('MSCI/AugmentedData/csv/指数计算清单','OLD_指数计算清单_20261023.csv')
+        session.directory['files'].append(item)
+        session.files[item['path']] = raw
+        excluded = []
+        ready = discover_indices(session.directory,'20261031',exclude_stale=True,excluded=excluded)
+        self.assertEqual(set(ready),{'A','B','C'})
+        self.assertEqual(excluded[0]['指数代码'],'OLD')
+        self.assertEqual(excluded[0]['过期天数'],8)
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = update_website('20261031',tmp,session=session)
+            self.assertEqual(len(snap.records),3)
+            self.assertNotIn(item['path'],snap.records)
+
+        # 剔除仅适用于过期材料，重复版本仍须报错。
+        session.directory['files'].append(dict(ready['A']))
+        with self.assertRaisesRegex(ValueError,'不唯一'):
+            discover_indices(session.directory,'20261031',exclude_stale=True)
+
     def test_existing_snapshot_fetches_new_ccx_basket_and_normalizes_tickers(self):
         from tail_index.index_reference import load_index_basket
         from tail_index.website import ensure_snapshot, required_files

@@ -53,7 +53,7 @@ class ReferenceBasisTests(unittest.TestCase):
         count=expected=0
         for path in sorted(folder.glob('*.zip')):
             snap=open_snapshot(folder,path.stem)
-            codes=discover_indices(snap.directory,path.stem,required_providers=())
+            codes=discover_indices(snap.directory,path.stem,required_providers=(),exclude_stale=True)
             expected+=len(codes)
             for code in codes:
                 with self.subTest(day=path.stem,code=code):
