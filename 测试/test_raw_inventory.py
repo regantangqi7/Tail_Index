@@ -9,6 +9,24 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 class RawInventoryTests(unittest.TestCase):
+    def test_real_mixed_clients_and_short_cover_on_november_eleven(self):
+        from tail_index import api
+        from tail_index.holdings import build_holdings
+        from tail_index.quota import load_quota_inventory
+        reports = api.reports(ROOT,'20261111')
+        tables = build_holdings(reports)
+        clients = tables['客户指数持仓'].set_index(['客户名称','指数代码'])
+        self.assertEqual(clients.loc[('盘京-盛信+同魁','SOLOGT6T'),'指数份数'],0)
+        self.assertEqual(clients.loc[('盘京-盛信+同魁','SOLOGT6T'),'剩余名义本金USD'],0)
+        self.assertEqual(clients.loc[('景林','NU119053'),'指数份数'],20233)
+        fills = reports.stock_trades.loc[reports.stock_trades['日期'].eq('2026-11-11') &
+                                        reports.stock_trades['指数代码'].eq('NU119053')]
+        self.assertEqual(set(fills.loc[fills['备注'].eq('NU119053_1'),'客户名称']),{'景林'})
+        self.assertEqual(set(fills.loc[fills['备注'].isin(['NU119053_2','NU119053_3']),'客户名称']),{'盘京-盛信+同魁'})
+        self.assertEqual(set(fills.loc[fills['客户名称'].eq('景林'),'买卖方向']),{'买入','卖出'})
+        quota, _ = load_quota_inventory(ROOT,'20261111',['NU119053','SOLOGT6T'])
+        self.assertEqual(len(quota.loc[quota['指数代码'].eq('SOLOGT6T')]),2)
+
     def fixtures(self,folder,amounts=(60,40),swaps=(('甲',100),)):
         b=Workbook();s=b.active
         s.append(['业务日期','委托序号','委托类型','证券代码','交易市场','委托方向','委托数量','成交数量','成交金额','备注','币种'])

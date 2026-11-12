@@ -1,6 +1,63 @@
 """纯交易库存。成交金额为买入减卖出净流出，不作为剩余持仓成本。"""
 from decimal import Decimal
+from collections import deque
 import pandas as pd
+
+
+def fifo_index_principal(frame):
+    """逐客户、完整指数代码按先入先出核销；本金取隔夜原金额，不取卖出回款。"""
+    keys = ['客户名称','指数代码']
+    fields = keys+['指数份数','FIFO剩余成本USD','剩余名义本金USD']
+    lot_fields = keys+['开仓流水编号','开仓日期','开仓方向','初始份数','初始名义本金USD',
+                       '剩余份数','剩余名义本金USD']
+    close_fields = keys+['开仓流水编号','平仓流水编号','平仓日期','核销份数','核销原始本金USD']
+    if frame.empty:
+        return pd.DataFrame(columns=fields),pd.DataFrame(columns=lot_fields),pd.DataFrame(columns=close_fields)
+    order = [c for c in ('日期','源行') if c in frame]
+    data = frame.sort_values(order,kind='stable') if order else frame
+    summaries,lots,closed = [],[],[]
+    for key,group in data.groupby(keys,sort=False):
+        labels = dict(zip(keys,key))
+        queue = deque()
+        position = Decimal(0)
+        for index,row in group.iterrows():
+            qty,amount = Decimal(str(row['交易份数'])),Decimal(str(row['交易金额']))
+            side = row['买卖方向']
+            if side not in {'买入','卖出'} or not qty.is_finite() or not amount.is_finite() or qty<=0 or amount<=0:
+                raise ValueError(f'{key}指数成交数量、金额或方向无效')
+            sign = 1 if side=='买入' else -1
+            identifier = row.get('指数流水编号',f'行{index}')
+            original = str(row.get('原交易方向',''))
+            if '平仓' in original and (position*sign>=0 or qty>abs(position)):
+                raise ValueError(f'{key}/{identifier}平仓库存不足：当前{position}份，{original}{qty}份，请核对完整历史回报')
+            if '开仓' in original and position*sign<0:
+                raise ValueError(f'{key}/{identifier}开仓方向与现有持仓相反，请核对开平标志或分开提供多空账户')
+            remaining = qty
+            while queue and queue[0]['开仓方向']!=side and remaining:
+                lot = queue[0]
+                count = min(remaining,lot['剩余份数'])
+                # 整批核销直接取剩余原金额，避免反复分摊后的小数残余。
+                released = (lot['剩余名义本金USD'] if count==lot['剩余份数'] else
+                            lot['剩余名义本金USD']*count/lot['剩余份数'])
+                lot['剩余份数']-=count
+                lot['剩余名义本金USD']-=released
+                remaining-=count
+                closed.append({**labels,'开仓流水编号':lot['开仓流水编号'],'平仓流水编号':identifier,
+                               '平仓日期':row.get('日期'),'核销份数':count,'核销原始本金USD':released})
+                if not lot['剩余份数']: queue.popleft()
+            if remaining:
+                principal = amount if remaining==qty else amount*remaining/qty
+                lot = {**labels,'开仓流水编号':identifier,'开仓日期':row.get('日期'),'开仓方向':side,
+                       '初始份数':remaining,'初始名义本金USD':principal,
+                       '剩余份数':remaining,'剩余名义本金USD':principal}
+                queue.append(lot)
+                lots.append(lot)
+            position+=sign*qty
+        principal = sum((lot['剩余名义本金USD'] for lot in queue),Decimal(0))
+        summaries.append({**labels,'指数份数':position,'FIFO剩余成本USD':principal*(1 if position>=0 else -1),
+                          '剩余名义本金USD':principal})
+    return (pd.DataFrame(summaries,columns=fields),pd.DataFrame(lots,columns=lot_fields),
+            pd.DataFrame(closed,columns=close_fields))
 
 
 def moving_average_pnl(frame,keys,quantity,prices):
@@ -60,6 +117,16 @@ def build_holdings(reports):
             '客户指数股票持仓':aggregate(reports.stock_trades,['客户名称','指数代码','证券代码'],'交易数量'),
             '指数成交':reports.index_trades.copy(),'股票成交':reports.stock_trades.copy(),
             '双回报核对':reports.checks.copy(),'来源文件':reports.sources.copy()}
+    principal,lots,closed = fifo_index_principal(reports.index_trades)
+    fields = ['FIFO剩余成本USD','剩余名义本金USD']
+    for name,keys in [('客户指数持仓',['客户名称','指数代码']),('汇总指数持仓',['指数代码'])]:
+        amounts = principal.groupby(keys,as_index=False,sort=False)[fields].sum()
+        tables[name] = tables[name].merge(amounts,on=keys,how='left',validate='one_to_one')
+    tables['指数本金批次'] = lots
+    tables['指数本金核销'] = closed
+    from .hedge import execution_warnings,position_checks
+    tables['对冲检查'] = execution_warnings(reports.stock_trades)
+    tables['对冲持仓检查'] = position_checks(tables['客户指数持仓'],tables['客户指数股票持仓'])
     if reports.raw_checks is not None and not reports.raw_checks.empty:
         tables['原始明细核对']=reports.raw_checks.copy()
     return tables

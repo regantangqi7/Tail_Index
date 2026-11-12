@@ -257,34 +257,31 @@ def stock_amount_in_direction(stock, direction):
 
 
 def validate_hedge_correction(fills, side, label):
-    """校验同批反向成交的证券、股数及先后关系。"""
-    code = str(fills.iloc[0]["指数代码"])
-    for (remark, ticker), legs in fills.groupby(['备注', '证券代码'], sort=False):
-        original = legs.loc[legs['买卖方向'].eq(side)]
-        correction = legs.loc[legs['买卖方向'].ne(side)]
-        if correction.empty:
-            continue
-        if original.empty or correction['交易数量'].sum() > original['交易数量'].sum():
-            raise ValueError(f'{label}/{code}/{remark}/{ticker}反向对冲缺少同备注同证券的原成交或超过原成交股数')
-        if {'首次成交时间_北京时间', '末次成交时间_北京时间'}.issubset(legs):
-            follows = correction['首次成交时间_北京时间'].min() >= original['末次成交时间_北京时间'].max()
-        else:
-            follows = correction['源行'].min() > original['源行'].max()
-        if not follows:
-            raise ValueError(f'{label}/{code}/{remark}/{ticker}无法确认反向对冲发生于原成交之后')
+    """保留真实超卖和交错成交；异常由对冲检查列示，不据此改写股数。"""
+    if side not in {'买入','卖出'} or not fills['买卖方向'].isin(['买入','卖出']).all():
+        raise ValueError(f'{label}对冲方向无效')
+
+
+def hedge_batch_side(fills, label):
+    """备注是对冲批次边界；先确认首笔方向，再核对同证券的反向回调。"""
+    if fills['买卖方向'].nunique() == 1:
+        return fills.iloc[0]['买卖方向']
+    order = '首次成交时间_北京时间' if '首次成交时间_北京时间' in fills else '源行'
+    if order not in fills:
+        raise ValueError(f'{label}同批买卖缺少成交时间或源行，无法确认对冲回补方向')
+    first = fills.loc[fills[order].eq(fills[order].min()),'买卖方向']
+    if first.nunique() != 1:
+        raise ValueError(f'{label}同批首笔买卖时间相同，无法确认对冲回补方向，请拆分备注')
+    side = first.iloc[0]
+    validate_hedge_correction(fills, side, label)
+    return side
 
 
 def raw_inventory_groups(stock, relevant, aliases, label):
     """整笔备注唯一分配到隔夜行；不按金额比例拆股，也不按行顺序猜客户。"""
     pairing_direction = stock['买卖方向'].copy()
-    for code, fills in stock.groupby('指数代码', sort=False):
-        official_sides = {row['交易方向'] for row in relevant.values()
-                          if str(row['代码']).strip().upper().removesuffix(' INDEX') == code}
-        if len(official_sides) != 1 or fills['买卖方向'].nunique() != 2:
-            continue
-        side = next(iter(official_sides))
-        validate_hedge_correction(fills, side, label)
-        pairing_direction.loc[fills.index] = side
+    for (code, remark), fills in stock.groupby(['指数代码','备注'], sort=False):
+        pairing_direction.loc[fills.index] = hedge_batch_side(fills,f'{label}/{code}/{remark}')
 
     output=[]
     for (code,side),group in stock.groupby(['指数代码',pairing_direction],sort=False):
@@ -312,7 +309,7 @@ def raw_inventory_groups(stock, relevant, aliases, label):
                 if not used&mask:search(i+1,used|mask,chosen+[(mask,basis)])
         search(0,0,[])
         if len(solutions)!=1:
-            raise ValueError(f'{label}/{code}/{side}无法唯一匹配隔夜客户及分笔（方案{len(solutions)}个），请核对金额或补充客户分笔对应')
+            raise ValueError(f'{label}/{code}/{side}无法唯一匹配隔夜客户及分笔（方案{len(solutions)}个），请核对金额、备注或补充客户分笔对应')
         for (n,r),(mask,_) in zip(swaps,solutions[0]):
             selected=[g for i,(_,g) in enumerate(batches) if mask>>i&1]
             matched=pd.concat(selected).copy()

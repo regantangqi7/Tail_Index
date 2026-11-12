@@ -21,13 +21,13 @@ from tail_index.notebooks import show
 '''
 
 SPECS = [
-    ('01_库存管理', '现货委托明细与隔夜回报按日期、指数、方向及金额唯一配对；客户取隔夜回报，兼容历史旧股票回报。',
+    ('01_库存管理', '客户及指数成交取隔夜回报，实际股票取现货明细。FIFO列示剩余名义本金；异常净头寸提示核查，有本日缓存时显示理论股数及建议调整股数。',
 '''AS_OF = None                   # 自动取最新成交日；历史截止日可填YYYYMMDD
 REPORT_DIR = "输入/成交回报"      # 现货委托明细与隔夜回报；保留完整历史
 OUTPUT_DIR = "输出"              # 同日期重跑替换同一份库存表
 ''',
      'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR)'),
-    ('02_持仓跟踪', '独立读取现货委托明细与隔夜回报（兼容历史旧格式），按指定日收盘价展示已实现、未实现及累计业务盈亏。',
+    ('02_持仓跟踪', '独立读取双回报，按指定日收盘价展示移动加权平均盈亏、FIFO剩余名义本金；提示对冲异常、理论股数及建议买卖调整数量。',
 '''AS_OF = "20261026"             # 收盘估值日；只接受该日价格
 REPORT_DIR = "输入/成交回报"
 INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、价格日期、来源
@@ -54,7 +54,7 @@ BBG_PORT = 8194
 OUTPUT_DIR = "输出"
 ''',
      'api.orders(ROOT, AS_OF, INDEX_CODE, INPUT_TYPE, VALUE, currency=CURRENCY, side=SIDE, price_type=PRICE_TYPE, short_sell=SHORT_SELL, index_name=INDEX_NAME, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
-    ('04_额度测算', '逐股匹配GAMS。每个MSCI指数独立上限15亿元，每个Solactive或CCX指数独立上限30亿元，均读取隔夜回报扣减未平仓成本。',
+    ('04_额度测算', '逐股匹配GAMS。每个MSCI指数独立上限15亿元，Solactive或CCX独立上限30亿元，读取隔夜回报按FIFO扣减未平仓原始本金。',
 '''AS_OF = None                   # 自动使用台北当天；历史日可填YYYYMMDD
 GAMS_FILE = ""                 # 留空读取 输入/GAMS/GAMS风控额度_日期.xlsx
 REPORT_DIR = "输入/成交回报"      # 累计全部历史隔夜回报；不要求股票回报
@@ -108,6 +108,20 @@ def show(result,root):
     import pandas as pd
     from IPython.display import display,Markdown,FileLink
     display(Markdown('**处理完成。** '+result.message))
+    basis = result.tables.get('理论清单依据')
+    if basis is not None and '读取状态' in basis:
+        missing = basis.loc[basis['读取状态'].fillna('').str.startswith('未采用')]
+        if not missing.empty:
+            display(Markdown('**部分理论股数检查未完成。** 真实库存已保留，请补齐有效本日缓存后重跑。'))
+            display(missing.style.format(na_rep='—',escape='html'))
+    for name in ('对冲持仓检查','对冲检查'):
+        table = result.tables.get(name)
+        if table is not None and not table.empty:
+            display(Markdown(f'### 请核查是否对冲有误：{name}（{len(table)}项）\n\n'
+                             '真实成交与净空头已保留。理论股数按剩余指数份数×所用清单每份股数计算，'
+                             '可交易目标按四舍五入取整股；建议仅供核查，不会自动下单。'
+                             '“待取得清单”表示缺少本日缓存，不能据此填入交易数量。'))
+            display(table.style.format(precision=6,na_rep='—',escape='html'))
     if '委托摘要' in result.tables:
         summary = result.tables['委托摘要'].iloc[0]
         display(Markdown(f'**本次锁定指数份数：{summary["指数份数"]:,.0f} 份**\n\n'

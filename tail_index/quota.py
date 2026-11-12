@@ -44,6 +44,14 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
                 raise ValueError(f'{date}/{code}原始明细有成交但隔夜回报尚未入库，请补充正式隔夜回报')
             if not registered['买卖方向'].eq(direction).any():
                 correction_codes.add(code)
+        # 同指数当天可同时有其他客户的正常卖出；仍须逐备注核对景林式回调。
+        batch_sides = {}
+        for _, row in detail_rows:
+            remark = str(row.get('备注') or '').strip().upper()
+            code = remark.split('_')[0]
+            if code in codes and Decimal(str(row.get('成交数量') or 0)) > 0:
+                batch_sides.setdefault((code,remark),set()).add(str(row.get('委托方向')).strip())
+        correction_codes.update(code for (code,_),sides in batch_sides.items() if len(sides)>1)
         for code in sorted(correction_codes):
             matching_rows = [(n, row) for n, row in detail_rows
                              if str(row.get('备注') or '').strip().upper().split('_')[0] == code]
@@ -63,8 +71,8 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
 
 
 def remaining_index_costs(trades, usd_cny):
-    """按客户分别释放平均成本，再汇总绝对占用，客户间多空不抵消额度。"""
-    from .holdings import moving_average_pnl
+    """按客户分别FIFO核销原始本金，汇总绝对占用，客户间多空不抵消。"""
+    from .holdings import fifo_index_principal
     fx=Decimal(str(usd_cny))
     if not fx.is_finite() or fx<=0: raise ValueError('USD/CNY必须为正有限数')
     columns=['客户名称','指数代码','指数份数','剩余成本USD','已占用成本CNY']
@@ -76,13 +84,8 @@ def remaining_index_costs(trades, usd_cny):
     for col in ('交易份数','交易金额'):
         if not all(Decimal(str(v)).is_finite() and Decimal(str(v))>0 for v in trades[col]):
             raise ValueError(f'指数库存{col}无效')
-    keys=['客户名称','指数代码']
-    # P&L共用同一移动加权成本算法；标记价不参与剩余成本，且此处不读取行情。
-    costs=moving_average_pnl(trades,keys,'交易份数',dict.fromkeys(trades['指数代码'],1))
-    signed=trades.assign(指数份数=[Decimal(str(q))*(1 if side=='买入' else -1)
-                                for q,side in zip(trades['交易份数'],trades['买卖方向'])])
-    positions=signed.groupby(keys,as_index=False,sort=False)['指数份数'].sum()
-    result=positions.merge(costs[keys+['剩余成本USD']],on=keys,validate='one_to_one')
+    costs,_,_=fifo_index_principal(trades)
+    result=costs.rename(columns={'FIFO剩余成本USD':'剩余成本USD'})
     result['已占用成本CNY']=[abs(v)*fx for v in result['剩余成本USD']]
     return result[columns]
 

@@ -64,7 +64,7 @@ class QuotaInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'库存|占用'):
             calculate_quota(data,7,msci_indices=['M1'])
 
-    def test_remaining_cost_releases_average_cost_not_sale_proceeds_and_no_customer_offset(self):
+    def test_remaining_cost_releases_fifo_principal_not_sale_proceeds_and_no_customer_offset(self):
         from tail_index.quota import remaining_index_costs
         trades=pd.DataFrame([
             ['甲','M1','买入',10,1000],['甲','M1','买入',10,3000],
@@ -72,9 +72,9 @@ class QuotaInventoryTests(unittest.TestCase):
             ['丙','M1','卖出',1,100],['甲','M2','买入',2,40],['甲','M2','卖出',2,60]],
             columns=['客户名称','指数代码','买卖方向','交易份数','交易金额'])
         result=remaining_index_costs(trades,7)
-        self.assertEqual(result.set_index(['客户名称','指数代码']).loc[('甲','M1'),'剩余成本USD'],3000)
+        self.assertEqual(result.set_index(['客户名称','指数代码']).loc[('甲','M1'),'剩余成本USD'],3500)
         self.assertEqual(result.groupby('指数代码')['已占用成本CNY'].sum().to_dict(),
-                         {'M1':Decimal(24500),'M2':Decimal(0)})
+                         {'M1':Decimal(28000),'M2':Decimal(0)})
 
     def test_real_closed_msci_positions_release_all_cap(self):
         from tail_index.quota import remaining_index_costs

@@ -13,7 +13,7 @@ def read_number(value, label, *, allow_zero=False):
     return number
 
 
-def infer_index_price(fills, basket, locked_units=None):
+def infer_index_price(fills, basket, locked_units=None, *, allow_signed=False):
     """点位按原单系数合成；金额/点位按0.5进1取整，不受计划份数限制。"""
     required = ['证券代码','交易市场','委托方向','委托数量','成交数量','成交均价']
     if not set(required).issubset(fills.columns):
@@ -37,17 +37,23 @@ def infer_index_price(fills, basket, locked_units=None):
         symbol = row['证券代码']
         if symbol not in lookup.index or row['交易市场'] != lookup.loc[symbol,'交易市场']:
             raise ValueError(f'第{number+2}行证券或交易市场与原清单不一致：{symbol}')
-        ordered = read_number(row['委托数量'],f'{symbol}委托数量',allow_zero=True)
-        executed = read_number(row['成交数量'],f'{symbol}成交数量',allow_zero=True)
+        def value(raw,label):
+            if not allow_signed: return read_number(raw,label,allow_zero=True)
+            parsed = Decimal(str(raw))
+            if not parsed.is_finite(): raise ValueError(f'{label}必须为有限数')
+            return parsed
+        ordered = value(row['委托数量'],f'{symbol}委托数量')
+        executed = value(row['成交数量'],f'{symbol}成交数量')
         if ordered != ordered.to_integral_value() or executed != executed.to_integral_value():
             raise ValueError('本版成交与委托数量均须为整数股。')
-        if executed > ordered:
+        if abs(executed) > abs(ordered):
             raise ValueError(f'{symbol}成交数量超过该行委托数量。')
-        price = read_number(row['成交均价'],f'{symbol}成交均价') if executed else Decimal(0)
+        price = (value(row['成交均价'],f'{symbol}成交均价') if allow_signed else
+                 read_number(row['成交均价'],f'{symbol}成交均价')) if executed else Decimal(0)
         amount = executed * price
         if '成交金额' in fills:
-            amount = read_number(row['成交金额'],f'{symbol}成交金额',allow_zero=not executed)
-            if (not executed and amount) or abs(amount-executed*price)>Decimal('.01'):
+            amount = value(row['成交金额'],f'{symbol}成交金额') if allow_signed else read_number(row['成交金额'],f'{symbol}成交金额',allow_zero=not executed)
+            if ((not executed and amount) or abs(amount-executed*price)>Decimal('.01')) and not (allow_signed and not executed):
                 raise ValueError(f'{symbol}成交金额与成交数量、均价不一致。')
         entry = grouped.setdefault(symbol, {'ordered':Decimal(0),'executed':Decimal(0),'amount':Decimal(0)})
         entry['ordered'] += ordered
@@ -61,7 +67,7 @@ def infer_index_price(fills, basket, locked_units=None):
         entry = grouped.get(symbol, {'ordered':Decimal(0),'executed':Decimal(0),'amount':Decimal(0)})
         average = entry['amount']/entry['executed'] if entry['executed'] else None
         contribution = (Fraction(per_unit)*Fraction(entry['amount'])/Fraction(entry['executed'])
-                        if average is not None else None)
+                        if average is not None and average>0 else None)
         if contribution is None:
             missing.append(symbol)
         else:
@@ -82,7 +88,10 @@ def infer_index_price(fills, basket, locked_units=None):
         '份数取整方式':'四舍五入（0.5进1）','原计划指数份数':None,'成交与计划份数差':None,
         '反算状态':'成交价不完整，无法反算成交点位和份数'}
     units = None
-    if not missing:
+    if not missing and (total_amount<=0 or exact_point<=0):
+        summary['成交点位_USD']=None
+        summary['反算状态']='净金额或合成点位非正，无法反算，请核查对冲'
+    elif not missing:
         # 保留原金额及均价的精确有理数，避免循环小数令恰好半份被错误舍去。
         ratio = Fraction(total_amount)/exact_point
         units = (2*ratio.numerator+ratio.denominator)//(2*ratio.denominator)
@@ -104,7 +113,7 @@ def infer_index_price(fills, basket, locked_units=None):
 
 def prepare_inverse_trades(stocks):
     """同批回补按实际净股数、净金额反算，独立备注分别保留方向。"""
-    from .reports import stock_amount_in_direction, validate_hedge_correction
+    from .reports import stock_amount_in_direction, hedge_batch_side
     stocks = stocks.copy()
     for side in ('买入','卖出'):
         stocks[f'原始{side}金额_USD'] = stocks['交易金额'].where(stocks['买卖方向'].eq(side), Decimal(0))
@@ -115,18 +124,12 @@ def prepare_inverse_trades(stocks):
         if group['买卖方向'].nunique() == 1:
             output.append(group)
             continue
-        order = '首次成交时间_北京时间' if '首次成交时间_北京时间' in group else '源行'
-        if order not in group:
-            raise ValueError(f'{key}同批买卖缺少成交时间或源行，无法确认对冲回补方向')
-        side = group.sort_values(order,kind='stable').iloc[0]['买卖方向']
-        validate_hedge_correction(group,side,str(key))
+        side = hedge_batch_side(group,str(key))
         net_rows = []
         for ticker, legs in group.groupby('证券代码',sort=False):
             quantity = sum((qty if direction==side else -qty
                             for qty,direction in zip(legs['交易数量'],legs['买卖方向'])),Decimal(0))
             amount = stock_amount_in_direction(legs,side)
-            if quantity <= 0 or amount <= 0:
-                raise ValueError(f'{key}/{ticker}回补后净股数或净金额非正，无法反算该股均价，请核对成交批次')
             row = legs.iloc[0].to_dict()
             row.update({'买卖方向':side,'交易数量':quantity,'交易金额':amount,'对冲回补已净额处理':True})
             for direction in ('买入','卖出'):
@@ -139,6 +142,7 @@ def prepare_inverse_trades(stocks):
 
 def infer_report_groups(stocks, baskets):
     """按指数/备注/方向分笔，含客户列时另分客户；汇总重算逐股VWAP。"""
+    original_stocks = stocks.copy()
     stocks = prepare_inverse_trades(stocks)
     batches,totals,details = [],[],[]
     batch_keys=(['客户名称'] if '客户名称' in stocks else [])+['指数代码','备注','买卖方向']
@@ -170,7 +174,7 @@ def infer_report_groups(stocks, baskets):
                 fills.append({'证券代码':row['证券代码'],'交易市场':'回报反算',
                     '委托方向':labels['买卖方向'],'委托数量':qty,'成交数量':qty,
                     '成交均价':amount/qty if qty else 0,'成交金额':amount})
-            detail,summary = infer_index_price(pd.DataFrame(fills),basket)
+            detail,summary = infer_index_price(pd.DataFrame(fills),basket,allow_signed=True)
             # 股票回报不含原委托量，不能以接口数量上界推断委托完成情况。
             for field in ('原委托全部成交','原计划指数份数','成交与计划份数差'):
                 summary.pop(field,None)
@@ -181,6 +185,16 @@ def infer_report_groups(stocks, baskets):
             target.append({**labels,'清单日期':baskets[code].attrs.get('清单日期',''),**summary})
             for field,value in {'层级':level,**labels}.items(): detail[field] = value
             details.append(detail)
+    from .hedge import execution_warnings
+    warnings = execution_warnings(original_stocks)
+    for table in (totals,batches):
+        for row in table:
+            affected = warnings.loc[warnings['指数代码'].eq(row['指数代码'])]
+            if row.get('备注') is not None: affected=affected.loc[affected['备注'].eq(row['备注'])]
+            if row.get('客户名称') is not None and '客户名称' in affected: affected=affected.loc[affected['客户名称'].eq(row['客户名称'])]
+            row['对冲需核查'] = not affected.empty
+            if row['对冲需核查']:
+                row['反算状态'] += '；对冲需核查，反算结果仅供核对'
     return {'指数汇总':pd.DataFrame(totals),'逐笔反算':pd.DataFrame(batches),
-            '成分反算':pd.concat(details,ignore_index=True)}
+            '成分反算':pd.concat(details,ignore_index=True),'对冲检查':warnings}
 

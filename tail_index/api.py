@@ -60,6 +60,8 @@ def inventory(root,as_of,*,report_dir='',output_dir=''):
     latest=pd.Timestamp(data.index_trades['日期'].max()).strftime('%Y%m%d')
     as_of=latest if automatic else cutoff
     tables=build_holdings(data)
+    from .hedge import inventory_checks
+    inventory_checks(root,as_of,tables)
     tables['日期说明']=pd.DataFrame([{'库存截止日':as_of,'最新成交日':latest,'命名日期含义':'库存截止日',
         '日期选择':'自动取最新成交日' if automatic else '手动指定截止日',
         '成交日期口径':'市场当地交易日；实际北京时间转换校验，美股自动适用纽约冬夏令时'}])
@@ -68,7 +70,8 @@ def inventory(root,as_of,*,report_dir='',output_dir=''):
         '库存累计至指定日，完全按双回报；指数份数、点位、金额直接取互换回报。'
         '股票支持原始现货委托明细或旧股票回报；现货明细按指数、方向及金额唯一配对隔夜行，客户取隔夜交易对手。'
         '多笔备注可以合并对应一行隔夜成交，不能唯一分配时停止；两边原金额及差额均保留。'
-        '净成交流出USD=买入金额−卖出金额，不代表剩余持仓成本；不取行情。',output_dir)
+        '剩余名义本金按客户、指数FIFO核销隔夜原始金额，批次和核销明细另表列示；净成交流出不是本金。'
+        '保留正股净空头与交错成交并提示核查；仅从本日本地清单缓存计算理论股数和调整建议，不取行情、不自动下单。',output_dir)
 
 
 def baskets(root,as_of,codes=None,refresh=False):
@@ -338,6 +341,7 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
 
 def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',report_fx_to_usd=None,output_dir=''):
     from .fills import infer_index_price,prepare_inverse_trades
+    from .hedge import execution_warnings
     from .index_reference import positive_decimal
     required(report_file,'股票回报 REPORT_FILE'); required(order_record,'原单记录 ORDER_RECORD')
     required(remark,'成交备注 REMARK'); required(client,'库存客户 CLIENT')
@@ -384,7 +388,7 @@ def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',
         rows.append({'证券代码':r['证券代码'],'交易市场':r['交易市场'],'委托方向':record['方向'],
                      '委托数量':r['委托数量'],'成交数量':qty,'成交均价':amount/qty if qty else 0,
                      '成交金额':amount})
-    detail,summary = infer_index_price(pd.DataFrame(rows),basket,record['计算摘要']['指数份数'])
+    detail,summary = infer_index_price(pd.DataFrame(rows),basket,record['计算摘要']['指数份数'],allow_signed=True)
     if report_currency!='USD':
         # 先在回报原币中精确确定份数，再换算展示，避免换汇精度改变半份取整结果。
         for key in ('成交点位_USD','实际成交金额_USD','指数名义成交金额_USD','名义与股票成交金额差_USD'):
@@ -397,6 +401,7 @@ def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',
     summary.update(指数代码=record['指数代码'],备注=remark,客户名称=client)
     return finish(root,f'成交反算_{record["指数代码"]}_{date}_{uuid4().hex[:6]}',
         {'反算结果':pd.DataFrame([summary]),'成分反算':detail,'已采用成交':raw_selected,
+         '对冲检查':execution_warnings(raw_selected),
          '回报换算':pd.DataFrame([{'回报金额币种':report_currency,'换算汇率_USD每原币':rate,'换算依据':fx_basis}]),
          '来源文件':pd.DataFrame([
             {'文件':source.name,'SHA256':sha256(source)},{'文件':path.name,'SHA256':sha256(path)}])},

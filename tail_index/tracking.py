@@ -5,8 +5,10 @@ from .holdings import build_holdings,moving_average_pnl
 
 
 def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
+    from .hedge import position_checks
     holdings = build_holdings(reports)
-    clients = holdings['客户指数持仓'][['客户名称','指数名称','指数代码','指数份数']].copy()
+    principal_fields = ['FIFO剩余成本USD','剩余名义本金USD']
+    clients = holdings['客户指数持仓'][['客户名称','指数名称','指数代码','指数份数',*principal_fields]].copy()
     actual = holdings['客户指数股票持仓'][['客户名称','指数代码','证券代码','证券数量']].copy()
     for frame,col in [(clients,'指数份数'),(actual,'证券数量')]: frame[col] = frame[col].astype(float)
     keys = ['客户名称','指数代码','证券代码']
@@ -35,7 +37,7 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
     needed = clients['指数份数'].ne(0)
     if (needed&(~np.isfinite(clients['收盘点位USD'])|clients['收盘点位USD'].le(0))).any(): raise ValueError('非零指数持仓缺少当日收盘点位')
     clients['指数市值USD'] = (clients['指数份数']*clients['收盘点位USD']).where(needed,0.)
-    total = clients.groupby(['指数名称','指数代码'],sort=False,as_index=False)[['指数份数','股票市值USD','指数市值USD','绝对偏差USD']].sum()
+    total = clients.groupby(['指数名称','指数代码'],sort=False,as_index=False)[['指数份数','股票市值USD','指数市值USD','绝对偏差USD',*principal_fields]].sum()
     total['收盘点位USD'] = total['指数代码'].map(index_quotes.set_index('指数代码')['参考点位'])
     for table in (clients,total):
         table.insert(0,'估值日',pd.Timestamp(str(as_of)))
@@ -68,5 +70,9 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
     total=total[[c for c in first if c in total]+[c for c in total if c not in first]]
     clients=clients[[c for c in ['客户名称',*first] if c in clients]+
                     [c for c in clients if c not in ['客户名称',*first]]]
+    checks=position_checks(holdings['客户指数持仓'],holdings['客户指数股票持仓'],components)
+    detail=detail.merge(checks[keys+['理论取整股数','建议方向','建议调整股数']],on=keys,how='left',validate='one_to_one')
     return {'汇总指数跟踪':total,'客户指数跟踪':clients,'客户逐股偏差':detail,
+            '对冲检查':holdings['对冲检查'],'对冲持仓检查':checks,
+            '指数本金批次':holdings['指数本金批次'],'指数本金核销':holdings['指数本金核销'],
             '双回报核对':reports.checks,'来源文件':reports.sources}
