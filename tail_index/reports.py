@@ -68,6 +68,23 @@ def rows(path, sheet=None):
         book.close()
 
 
+def execution_rows_for_day(path, business_day):
+    """跨日导出只处理文件名对应业务日；其他业务日原行显式留在核对表。"""
+    records=rows(path)
+    dates={day(r['业务日期']) for _,r in records if r.get('业务日期') is not None}
+    if dates and business_day not in dates: raise ValueError(f'{path.name}不包含文件名对应业务日期{business_day}')
+    if len(dates)<=1: return records,pd.DataFrame()
+    selected,audit=[],[]
+    for n,r in records:
+        if r.get('业务日期') is None or day(r['业务日期'])==business_day:
+            selected.append((n,r))
+        else:
+            audit.append({'源文件':path.name,'源行':n,'原业务日期':day(r['业务日期']),
+                          '备注':r.get('备注'),'证券代码':r.get('证券代码'),'成交数量':r.get('成交数量'),
+                          '成交金额':r.get('成交金额'),'读取状态':'未采用：非本文件交易日，须由对应日期文件处理'})
+    return selected,pd.DataFrame(audit)
+
+
 def stock_rows(path, business_day):
     required = {'业务日期','证券代码','委托方向','成交数量','成交金额','备注','客户名称'}
     result = []
@@ -179,7 +196,8 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD', *, sourc
         if qty>number(row['委托数量'],label+'委托数量'): raise ValueError(f'{label}成交数量超过委托数量')
         result.append({'日期':datetime.strptime(business_day,'%Y%m%d'),'指数代码':code,'备注':remark,
             '买卖方向':direction,'证券代码':ticker,'交易数量':qty,'交易金额':amount,
-            '交易市场':str(row['交易市场']).strip(),'币种':currency,'委托序号':identifier,'源文件':path.name,'源行':n,**dates})
+            '交易市场':str(row['交易市场']).strip(),'币种':currency,'委托序号':identifier,'源文件':path.name,'源行':n,
+            **{k:row[k] for k in ('组合编号','组合名称','资金账号','通道机构名称') if k in row},**dates})
         audit.append({**record,'读取状态':'已采用：当日实际成交'})
     columns=['日期','指数代码','备注','买卖方向','证券代码','交易数量','交易金额','交易市场','币种','委托序号','源文件','源行']
     return pd.DataFrame(result).reindex(columns=list(dict.fromkeys(columns+[k for r in result for k in r]))),pd.DataFrame(audit)
@@ -361,13 +379,19 @@ def load_reports(folder, cutoff_date, *, aliases=None):
         if not swaps or not required.issubset(swaps[0][1]):
             raise ValueError(f'{swap_path.name}缺少互换回报必要字段')
         if is_raw:
-            raw=rows(stock_path)
+            raw,other_days=execution_rows_for_day(stock_path,business_day)
             # 原始明细无客户；只识别指数命名，避免把全账户普通正股成交带入库存。
+            remarked_codes={str(r.get('备注') or '').strip().upper().split('_')[0] for _,r in raw}
             relevant_codes={str(r['代码']).strip().upper().removesuffix(' INDEX') for _,r in swaps
-                            if re.fullmatch(r'(?:NU\d+[A-Z0-9]*|MX[A-Z0-9]+|SOL[A-Z0-9]+)',str(r['代码']).strip().upper())}
+                            if re.fullmatch(r'(?:NU\d+[A-Z0-9]*|SOL[A-Z0-9]+)',str(r['代码']).strip().upper())
+                            or (str(r['代码']).strip().upper().startswith('MX') and
+                                ('MSCI' in str(r['证券简称']).upper()
+                                 or str(r['证券简称']).strip().upper()==str(r['代码']).strip().upper()
+                                 or str(r['代码']).strip().upper() in remarked_codes))}
             relevant_codes.update(str(r.get('备注') or '').strip().upper().split('_')[0] for _,r in raw
                                   if re.fullmatch(r'[A-Z0-9]+_[1-9][0-9]*',str(r.get('备注') or '').strip().upper()))
-            stock,audit=raw_execution_rows(stock_path,business_day,relevant_codes,'USD')
+            stock,audit=raw_execution_rows(stock_path,business_day,relevant_codes,'USD',source_rows=raw)
+            if not other_days.empty: audits.append(other_days)
             audits.append(audit)
             if stock.empty:raise ValueError(f'{stock_path.name}没有可入库的指数实际成交')
             if (business_day,'股票') in files:
@@ -446,7 +470,7 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 securities.append(dict(zip(STOCK_COLUMNS,[r['日期'],client,name,code,r['证券代码'],r['买卖方向'],
                     r['交易数量'],r['交易金额']/r['交易数量'],r['交易金额'],identifier+'-R'+str(r['源行']),identifier]),
                     源文件=stock_path.name,源行=int(r['源行']),备注=r['备注'],
-                    **{k:r[k] for k in r.index if k in {'交易日','日期依据','市场时区'} or k.endswith(('_北京时间','_市场'))}))
+                    **{k:r[k] for k in r.index if k in {'交易日','日期依据','市场时区','交易市场','组合编号','组合名称','资金账号','通道机构名称'} or k.endswith(('_北京时间','_市场'))}))
             checks.append({'日期':group.iloc[0]['日期'],'客户名称':client,'指数代码':code,'备注':remark,
                 '方向':direction,'匹配依据':basis,'股票金额USD':amount,'互换金额USD':swap_amount,'金额差额USD':amount-swap_amount,
                 '股票买入金额USD':sum(group.loc[group['买卖方向'].eq('买入'),'交易金额'],Decimal(0)),

@@ -25,8 +25,13 @@ SPECS = [
 '''AS_OF = None                   # 自动取最新成交日；历史截止日可填YYYYMMDD
 REPORT_DIR = "输入/成交回报"      # 现货委托明细与隔夜回报；保留完整历史
 OUTPUT_DIR = "输出"              # 同日期重跑替换同一份库存表
+ADJUSTMENT_AS_OF = None          # None随本次截止日；AS_OF=None时使用台北当天清单
+POSITION_FILE = ""              # 生成可导入文件前提供本日境外组合证券；独立调仓后重新导出
+EXPORT_ADJUSTMENT_IMPORT = False # 先完成内部调组合、更新持仓后才设True；日常先查看建议
+ADJUSTMENT_PORTFOLIO = "600180"
+ADJUSTMENT_PRICE_TYPE = "MOC"    # MOC / 市价
 ''',
-     'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR)'),
+     'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR, adjustment_as_of=ADJUSTMENT_AS_OF, position_file=POSITION_FILE, export_adjustment_import=EXPORT_ADJUSTMENT_IMPORT, adjustment_portfolio=ADJUSTMENT_PORTFOLIO, adjustment_price_type=ADJUSTMENT_PRICE_TYPE)'),
     ('02_持仓跟踪', '独立读取双回报，按指定日收盘价展示移动加权平均盈亏、FIFO剩余名义本金；提示对冲异常、理论股数及建议买卖调整数量。',
 '''AS_OF = "20261026"             # 收盘估值日；只接受该日价格
 REPORT_DIR = "输入/成交回报"
@@ -108,6 +113,18 @@ def show(result,root):
     import pandas as pd
     from IPython.display import display,Markdown,FileLink
     display(Markdown('**处理完成。** '+result.message))
+    if '调整导入说明' in result.tables:
+        display(Markdown('**建议调整与导入状态**'))
+        display(result.tables['调整导入说明'].style.format(na_rep='—',escape='html'))
+        for name in ('账户建议调整','建议调整汇总'):
+            if name in result.tables:
+                scope=('按本日系统实际持仓，是日常导入依据' if name=='账户建议调整' else
+                       '按客户历史成交流水核对；独立对冲调仓后可能尚未更新，不直接据此下单')
+                display(Markdown(f'**{name}**：{scope}。按证券净额合并，客户间相反建议抵销；请勿重复提交。'))
+                table=result.tables[name]
+                table=table.loc[table['建议调整股数'].gt(0)] if '建议调整股数' in table else table
+                if table.empty: display(Markdown('没有非零建议调整。'))
+                else: display(table.style.format(precision=6,na_rep='—',escape='html'))
     basis = result.tables.get('理论清单依据')
     if basis is not None and '读取状态' in basis:
         missing = basis.loc[basis['读取状态'].fillna('').str.startswith('未采用')]

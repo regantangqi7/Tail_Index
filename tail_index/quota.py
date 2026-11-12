@@ -13,7 +13,7 @@ CCX_CAP_CNY = Decimal('3000000000')
 
 
 def load_quota_inventory(root, as_of, codes, *, report_dir=''):
-    from .reports import load_index_reports,rows,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups
+    from .reports import load_index_reports,execution_rows_for_day,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups
     folder=Path(report_dir or '输入/成交回报')
     if not folder.is_absolute(): folder=Path(root)/folder
     alias_path=Path(root)/'输入/客户映射.json'
@@ -27,7 +27,7 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
         date=day(match[1])
         if date>as_of: continue
         digest=sha256(path)
-        detail_rows = rows(path)
+        detail_rows,other_days = execution_rows_for_day(path,date)
         day_trades = trades.loc[trades['日期'].eq(pd.Timestamp(date))]
         correction_codes = set()
         for n,row in detail_rows:
@@ -63,7 +63,7 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
             raw_inventory_groups(stock,registered.set_index('源行').to_dict('index'),{},date)
         if sha256(path)!=digest: raise ValueError(f'读取期间回报已变化：{path.name}')
         sources=pd.concat([sources,pd.DataFrame([{'业务日期':date,'类型':'成交完整性检查（不作库存成本）',
-            '源文件':path.name,'SHA256':digest,'读取状态':'已核对隔夜记录及同备注反向对冲'}])],ignore_index=True)
+            '源文件':path.name,'SHA256':digest,'读取状态':f'已核对隔夜记录及同备注反向对冲；跨日未采用{len(other_days)}行'}])],ignore_index=True)
     if alias_path.exists():
         sources=pd.concat([sources,pd.DataFrame([{'类型':'客户映射','源文件':alias_path.name,
             'SHA256':sha256(alias_path)}])],ignore_index=True)

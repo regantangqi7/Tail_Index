@@ -11,6 +11,24 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 class RawExecutionTests(unittest.TestCase):
+    def test_multiday_export_selects_filename_day_and_audits_other_days(self):
+        from tail_index.reports import execution_rows_for_day,raw_execution_rows
+        from openpyxl import load_workbook
+        base=['1','报单委托','A','纳斯达克','买入',10,2,20,0,0,'NU119053_1','USD']
+        with tempfile.TemporaryDirectory() as tmp:
+            path=self.make_report(tmp,[base,base])
+            book=load_workbook(path);book.active['A3']='20261103';book.save(path);book.close()
+            selected,audit=execution_rows_for_day(path,'20261102')
+            stock,_=raw_execution_rows(path,'20261102',['NU119053'],source_rows=selected)
+            self.assertEqual(stock['交易数量'].tolist(),[2])
+            self.assertEqual(audit['源行'].tolist(),[3])
+            self.assertEqual(audit['原业务日期'].tolist(),['20261103'])
+            self.assertIn('非本文件交易日',audit.iloc[0]['读取状态'])
+            # A wholly misnamed one-day file still fails the original date check.
+            book=load_workbook(path);book.active['A2']='20261103';book.save(path);book.close()
+            with self.assertRaisesRegex(ValueError,'业务日期'):
+                execution_rows_for_day(path,'20261102')
+
     def make_report(self,folder,records,broken_dimensions=False):
         p=Path(folder)/'境外现货委托明细20261102.xlsx'
         b=Workbook();s=b.active

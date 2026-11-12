@@ -1,0 +1,134 @@
+"""按证券净额生成对冲建议；仅导出文件，不提交交易。"""
+from copy import copy
+from decimal import Decimal,InvalidOperation
+from pathlib import Path
+import re
+import pandas as pd
+from openpyxl import load_workbook
+from .order_template import read_template_markets
+
+HEADERS=['证券代码','交易市场','委托方向','价格类型','委托价格','委托数量','金额','金额币种','沽空标识']
+ORDER_COLUMNS=['证券代码','交易市场','委托方向','委托数量','沽空标识']
+
+
+def integer(value,label):
+    try: number=Decimal(str(value))
+    except (InvalidOperation,TypeError,ValueError) as error:
+        raise ValueError(f'{label}缺少有效数值') from error
+    if not number.is_finite() or number!=number.to_integral_value():
+        raise ValueError(f'{label}必须为有限整数股')
+    return number
+
+
+def plan_adjustments(target,current,markets):
+    """证券层面目标减实际；卖出跨零时将平多与沽空分开，避免沽空标识错误。"""
+    summary,orders=[],[]
+    for ticker in sorted(set(target)|set(current)):
+        actual=integer(current.get(ticker,0),ticker+'实际股数')
+        goal=integer(target.get(ticker,0),ticker+'目标股数');delta=goal-actual
+        market=markets.get(ticker)
+        if delta and not market: raise ValueError(f'{ticker}缺少已核验的交易市场，不按证券后缀猜测')
+        summary.append({'证券代码':ticker,'交易市场':market,'实际股数':actual,'理论取整股数':goal,
+                        '建议方向':'买入' if delta>0 else '卖出' if delta<0 else '无需调整',
+                        '建议调整股数':abs(delta),'建议净调整股数':delta,'调整后股数':actual+delta,
+                        '调整后差额':actual+delta-goal})
+        legs=[]
+        if delta>0: legs=[('买入',delta,'否')]
+        elif delta<0:
+            close=min(max(actual,Decimal(0)),-delta)
+            if close: legs.append(('卖出',close,'否'))
+            if -delta>close: legs.append(('卖出',-delta-close,'是'))
+        orders.extend({'证券代码':ticker,'交易市场':market,'委托方向':side,'委托数量':int(qty),'沽空标识':short}
+                      for side,qty,short in legs)
+    return pd.DataFrame(summary),pd.DataFrame(orders,columns=ORDER_COLUMNS)
+
+
+def export_adjustment_template(orders,output_path,template_path,price_type='MOC'):
+    """与交易清单相同的原九列模板；允许同文件不同证券买卖，保留辅助页和下拉。"""
+    if price_type not in {'MOC','市价'}: raise ValueError('建议调整价格类型支持MOC或市价')
+    if orders.empty: raise ValueError('没有非零建议调整，不生成空导入表')
+    allowed=read_template_markets(template_path)
+    for _,r in orders.iterrows():
+        if r['交易市场'] not in allowed: raise ValueError(f'{r["证券代码"]}交易市场不在原模板允许列表')
+        if not re.fullmatch(r'[A-Z0-9][A-Z0-9./-]*',str(r['证券代码'])): raise ValueError('证券代码无效')
+        if r['委托方向'] not in {'买入','卖出'} or r['沽空标识'] not in {'是','否'}: raise ValueError('方向或沽空标识无效')
+        if r['委托方向']=='买入' and r['沽空标识']=='是': raise ValueError('买入不能标记沽空')
+        if integer(r['委托数量'],'委托数量')<=0: raise ValueError('委托数量必须为正整数')
+    output_path=Path(output_path);output_path.parent.mkdir(parents=True,exist_ok=True)
+    book=load_workbook(template_path)
+    try:
+        sheet=book['委托信息']
+        if [c.value for c in sheet[1]]!=HEADERS: raise ValueError('模板列名或顺序变化，请先核对')
+        styles=[copy(c._style) for c in sheet[2]]
+        sheet.delete_rows(2,max(sheet.max_row-1,0))
+        for n,(_,r) in enumerate(orders.iterrows(),2):
+            values=[r['证券代码'],r['交易市场'],r['委托方向'],price_type,None,int(r['委托数量']),None,None,r['沽空标识']]
+            for c,(value,style) in enumerate(zip(values,styles),1):
+                cell=sheet.cell(n,c,value);cell._style=copy(style)
+        with output_path.open('xb') as handle: book.save(handle)
+    finally: book.close()
+    return output_path
+
+
+def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfolio='600180'):
+    """流水建议每次生成；本日系统持仓另作账户建议，防止调仓后仍用旧流水重复下单。"""
+    from .reports import rows,day,sha256
+    from .quota import GAMS_MARKETS
+    from decimal import ROUND_HALF_UP
+    positions=tables['客户指数持仓'];active=positions.loc[positions['指数份数'].ne(0)]
+    present=set(components['指数代码']) if '指数代码' in components else set()
+    missing=set(active['指数代码'])-present
+    if missing: raise ValueError(f'缺少本日理论清单：{sorted(missing)}；仅保留库存核查，不生成完整调整建议')
+    target={};markets={};groups={}
+    if '市场组' in components:
+        for _,c in components.iterrows(): groups.setdefault(c['证券代码'],set()).add(c['市场组'])
+    for _,r in active.iterrows():
+        for _,c in components.loc[components['指数代码'].eq(r['指数代码'])].iterrows():
+            ticker=c['证券代码'];qty=Decimal(str(r['指数份数']))*Decimal(str(c['每份指数股数']))
+            target[ticker]=target.get(ticker,Decimal(0))+qty.quantize(Decimal(1),rounding=ROUND_HALF_UP)
+    stocks=tables['股票成交']
+    if '交易市场' in stocks:
+        for _,r in stocks.sort_values(['日期','源行'],kind='stable').iterrows():
+            if pd.notna(r.get('交易市场')):
+                market=r['交易市场'];group=GAMS_MARKETS.get(market)
+                if group is None: raise ValueError(f'{r["证券代码"]}缺少已核验市场组：{market}')
+                groups.setdefault(r['证券代码'],set()).add(group)
+                markets[r['证券代码']]=market
+    if any(len(v)>1 for v in groups.values()): raise ValueError('同名证券存在跨市场组记录，请按市场拆分，不能按代码合并')
+    current=tables['汇总股票持仓'].set_index('证券代码')['证券数量'].to_dict()
+    summary,_=plan_adjustments(target,current,{**dict.fromkeys(set(target)|set(current),'未取得市场'),**markets})
+    tables['建议调整汇总']=summary
+    if not position_file: return None,'未生成导入：请提供本日系统组合持仓，不能按旧成交流水判断调仓是否已执行'
+    path=Path(position_file)
+    if not path.is_absolute(): path=Path(root)/path
+    from zipfile import BadZipFile
+    from openpyxl.utils.exceptions import InvalidFileException
+    digest=sha256(path)
+    try: records=rows(path)
+    except (BadZipFile,InvalidFileException,OSError) as error:
+        raise ValueError(f'无法读取系统持仓文件：{path.name}，请重新导出') from error
+    needed={'日期','组合编号','证券代码','交易市场','证券类别','当前数量'}
+    if not records or not needed.issubset(records[0][1]):
+        raise ValueError(f'系统持仓缺少必要列：{sorted(needed-set(records[0][1]) if records else needed)}')
+    account={};scope=set(target)|set(current)
+    selected=[(n,r) for n,r in records if str(r.get('组合编号')).strip().removesuffix('.0')==str(portfolio)]
+    if not selected: raise ValueError(f'系统持仓没有组合{portfolio}，不能按零持仓生成买单')
+    for n,r in selected:
+        if day(r['日期'])!=as_of: raise ValueError(f'组合持仓日期与建议调整日{as_of}不同，请重新导出本日持仓')
+        market=str(r['交易市场']).strip()
+        ticker=str(r['证券代码']).strip().upper()
+        if re.fullmatch(r'\d+\.0',ticker): ticker=ticker[:-2]
+        if market=='韩国交易所' and ticker.isdigit(): ticker=ticker.zfill(6)
+        if ticker not in scope: continue
+        market_group=GAMS_MARKETS.get(market)
+        if market_group is None or (ticker in groups and market_group not in groups[ticker]):
+            raise ValueError(f'{ticker}系统持仓与指数/历史成交的市场组不同，不能混入跨市场持仓')
+        if r.get('证券类别') not in {'股票','存托凭证','单市场ETF','跨市场ETF'}:
+            raise ValueError(f'{ticker}账户持仓证券类别{r.get("证券类别")}未支持，不能默认为零持仓')
+        if ticker in account: raise ValueError(f'{ticker}账户持仓存在重复或跨市场记录，请拆分核对')
+        account[ticker]=integer(r['当前数量'],ticker+'账户持仓');markets[ticker]=market
+    account_summary,orders=plan_adjustments({k:target.get(k,0) for k in scope},account,markets)
+    tables['账户建议调整']=account_summary
+    tables['调整持仓来源']=pd.DataFrame([{'源文件':path.name,'SHA256':digest,'组合编号':portfolio,'持仓日':as_of}])
+    if sha256(path)!=digest: raise ValueError('读取期间系统持仓已变化，请重新运行')
+    return orders,'账户建议以本日系统持仓为准；需先完成内部调组合并更新持仓，再生成可导入文件'

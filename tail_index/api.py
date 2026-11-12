@@ -53,7 +53,8 @@ def finish(root,stem,tables,message,output_dir=''):
     return Result(tables,[write_workbook(path,tables)],message)
 
 
-def inventory(root,as_of,*,report_dir='',output_dir=''):
+def inventory(root,as_of,*,report_dir='',output_dir='',adjustment_as_of=None,position_file='',
+              export_adjustment_import=False,adjustment_portfolio='600180',adjustment_price_type='MOC'):
     automatic=as_of is None
     cutoff=datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d') if automatic else day(required(as_of,'库存截止日 AS_OF'))
     data = reports(root,cutoff,report_dir)
@@ -61,17 +62,42 @@ def inventory(root,as_of,*,report_dir='',output_dir=''):
     as_of=latest if automatic else cutoff
     tables=build_holdings(data)
     from .hedge import inventory_checks
-    inventory_checks(root,as_of,tables)
-    tables['日期说明']=pd.DataFrame([{'库存截止日':as_of,'最新成交日':latest,'命名日期含义':'库存截止日',
+    from .adjustments import inventory_suggestions,export_adjustment_template
+    adjustment_date=day(adjustment_as_of if adjustment_as_of is not None else cutoff)
+    components=inventory_checks(root,adjustment_date,tables)
+    orders=None;adjustment_files=[]
+    try:
+        orders,status=inventory_suggestions(root,adjustment_date,tables,components,
+            position_file=position_file,portfolio=adjustment_portfolio)
+        if export_adjustment_import and orders is not None:
+            if orders.empty: status='本日账户已对齐理论，未生成空导入表'
+            else:
+                stamp=datetime.now(ZoneInfo('Asia/Taipei')).strftime('%H%M%S%f')
+                output=resolve(root,output_dir,'输出')/f'建议调整_{adjustment_portfolio}_{adjustment_date}_{stamp}.xlsx'
+                export_adjustment_template(orders,output,Path(root)/'输入/境外委托导入模板.xlsx',adjustment_price_type)
+                adjustment_files.append(output)
+                status='已生成原九列模板；导入前在系统选择目标账户和组合，禁止重复提交同一批建议'
+        elif orders is not None: status='已按本日账户持仓列示建议；生成导入开关关闭，未生成导入文件'
+    except (ValueError,FileNotFoundError) as error:
+        status='未生成导入：'+str(error)
+    if '建议调整汇总' not in tables: tables['建议调整汇总']=pd.DataFrame(columns=['证券代码','建议方向','建议调整股数'])
+    tables['调整导入说明']=pd.DataFrame([{'建议调整日':adjustment_date,'目标组合':adjustment_portfolio,
+        '价格类型':adjustment_price_type,'导入状态':status,
+        '适用条件':'先完成同券商内部调组合并重新导出本日持仓；跨券商归集当日使用专用合并清单，不重复使用账户理论对齐建议',
+        '说明':'原九列模板没有组合字段，必须在交易系统选对资金账户和组合；建议不代表成交。客户流水与系统持仓差异另行核对'}])
+    tables['日期说明']=pd.DataFrame([{'库存截止日':as_of,'最新成交日':latest,'建议调整日':adjustment_date,'命名日期含义':'库存截止日',
         '日期选择':'自动取最新成交日' if automatic else '手动指定截止日',
         '成交日期口径':'市场当地交易日；实际北京时间转换校验，美股自动适用纽约冬夏令时'}])
-    return finish(root,'库存_'+as_of,tables,
+    result=finish(root,'库存_'+as_of,tables,
         f'库存截止日={as_of}；最新成交日={latest}。'
         '库存累计至指定日，完全按双回报；指数份数、点位、金额直接取互换回报。'
         '股票支持原始现货委托明细或旧股票回报；现货明细按指数、方向及金额唯一配对隔夜行，客户取隔夜交易对手。'
         '多笔备注可以合并对应一行隔夜成交，不能唯一分配时停止；两边原金额及差额均保留。'
         '剩余名义本金按客户、指数FIFO核销隔夜原始金额，批次和核销明细另表列示；净成交流出不是本金。'
-        '保留正股净空头与交错成交并提示核查；仅从本日本地清单缓存计算理论股数和调整建议，不取行情、不自动下单。',output_dir)
+        '保留正股净空头与交错成交并提示核查；仅从指定核对日本地清单缓存计算理论股数和调整建议，不取行情、不自动下单。'
+        '每次生成按证券净额的建议汇总。可导入文件要求提供本日系统持仓并主动开启导出，避免用旧流水重复下单。',output_dir)
+    result.files.extend(adjustment_files)
+    return result
 
 
 def baskets(root,as_of,codes=None,refresh=False):
@@ -294,7 +320,7 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
     match = re.search(r'(\d{8})',source.stem)
     if not match: raise ValueError('股票回报文件名缺少业务日期')
     date = day(match[1]);digest = sha256(source)
-    from .reports import rows,raw_execution_rows
+    from .reports import rows,raw_execution_rows,execution_rows_for_day
     raw=rows(source)
     is_raw=bool(raw and '委托序号' in raw[0][1])
     audit=None
@@ -305,7 +331,9 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
         expired = []
         known=discover_indices(snapshot.directory,date,required_providers=(),exclude_stale=True,excluded=expired)
         known_codes = set(known) | {record['指数代码'] for record in expired}
-        stocks,audit=raw_execution_rows(source,date,known_codes,report_currency)
+        selected,other_days=execution_rows_for_day(source,date)
+        stocks,audit=raw_execution_rows(source,date,known_codes,report_currency,source_rows=selected)
+        if not other_days.empty: audit=pd.concat([audit,other_days],ignore_index=True)
         if stocks.empty: raise ValueError('原始委托明细中没有可反算的指数实际成交，请核对备注和成交数量')
     else:
         stocks = stock_rows(source,date)

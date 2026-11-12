@@ -71,6 +71,7 @@ def inventory_checks(root,as_of,tables):
     from pathlib import Path
     from zipfile import BadZipFile
     from .index_reference import load_index_basket
+    from .quota import security_market_group
     components,sources = [],[]
     positions=tables['客户指数持仓']
     active=positions.loc[positions['指数份数'].ne(0),'指数代码'].unique()
@@ -81,7 +82,9 @@ def inventory_checks(root,as_of,tables):
                 basket,date,files=load_index_basket(code,as_of,folder)
                 if date!=as_of: raise ValueError(f'本日清单缺失，缓存清单日期为{date}')
                 components.extend({'指数代码':code,'证券代码':r['证券代码'].split()[0],
-                                   '每份指数股数':r['清单股数']} for _,r in basket.iterrows())
+                                   '每份指数股数':r['清单股数'],
+                                   '市场组':security_market_group(r['证券代码'])}
+                                  for _,r in basket.iterrows())
                 sources.extend({'指数代码':code,'理论清单日期':date,**f} for f in files)
             except (ValueError,OSError,KeyError,BadZipFile) as error:
                 sources.append({'指数代码':code,'读取状态':'未采用：'+str(error)})
@@ -89,3 +92,4 @@ def inventory_checks(root,as_of,tables):
         sources.extend({'指数代码':code,'读取状态':f'未采用：缺少本日网站缓存{as_of}.zip'} for code in active)
     tables['对冲持仓检查']=position_checks(positions,tables['客户指数股票持仓'],pd.DataFrame(components))
     tables['理论清单依据']=pd.DataFrame(sources,columns=None if sources else ['指数代码','理论清单日期','读取状态'])
+    return pd.DataFrame(components)

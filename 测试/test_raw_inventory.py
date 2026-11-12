@@ -9,6 +9,36 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 class RawInventoryTests(unittest.TestCase):
+    def test_msci_index_named_by_code_still_requires_stock_match(self):
+        from openpyxl import load_workbook
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);self.fixtures(folder)
+            path=folder/'副本跨境收益互换成交回报20261102_隔夜.xlsx'
+            book=load_workbook(path)
+            book.active.append(['MXUS0SO','MXUS0SO','买入',10,10,100,'乙'])
+            book.save(path);book.close()
+            with self.assertRaisesRegex(ValueError,'未配对'):
+                load_reports(folder,'20261102')
+
+    def test_quota_rejects_wholly_misnamed_raw_report(self):
+        from tail_index.quota import load_quota_inventory
+        from openpyxl import load_workbook
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);self.fixtures(folder)
+            path=folder/'境外现货委托明细20261102.xlsx'
+            book=load_workbook(path)
+            for row in book.active.iter_rows(min_row=2): row[0].value='20261103'
+            book.save(path);book.close()
+            with self.assertRaisesRegex(ValueError,'业务日期'):
+                load_quota_inventory(folder,'20261102',['NU123'],report_dir=folder)
+
+    def test_real_multiday_october_export_does_not_treat_mxl_stock_as_msci_index(self):
+        data=load_reports(ROOT/'输入/成交回报','20261030',aliases={'盘京-盛信':'盘京-盛信+同魁'})
+        latest=data.index_trades.loc[data.index_trades['日期'].eq('2026-10-30')]
+        self.assertEqual(latest['指数代码'].tolist(),['SOLTEI6N'])
+        self.assertEqual(latest['交易份数'].tolist(),[Decimal(44150)])
+        self.assertEqual(len(data.raw_checks.loc[data.raw_checks['读取状态'].str.contains('非本文件交易日')]),350)
+
     def test_real_mixed_clients_and_short_cover_on_november_eleven(self):
         from tail_index import api
         from tail_index.holdings import build_holdings
