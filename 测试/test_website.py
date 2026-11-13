@@ -36,6 +36,27 @@ class Session:
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_ccx_mixed_nasdaq_nyse_codes_and_unknown_suffix(self):
+        from tail_index.index_reference import load_index_basket
+        from tail_index.order_template import resolve_order_identity
+        for suffix in ['N','L']:
+            with self.subTest(suffix=suffix),tempfile.TemporaryDirectory() as tmp:
+                session=Session()
+                item,_=source('CCX/AugmentedData/csv/指数计算清单','CCX45479_指数计算清单_20261023.csv')
+                raw=('证券代码,证券简称,清单股数,调整后开盘参考价\nAAOI.O,AAOI,1,10\nCOHR.'+suffix+',Coherent,2,100\n').encode('utf-8')
+                item['size']=len(raw);session.directory['files'].append(item);session.files[item['path']]=raw
+                update_website('20261026',tmp,session=session)
+                if suffix=='L':
+                    with self.assertRaisesRegex(ValueError,'尚未映射'):
+                        load_index_basket('CCX45479','20261026',tmp)
+                else:
+                    basket,_,_=load_index_basket('CCX45479','20261026',tmp)
+                    self.assertEqual(basket['证券代码'].tolist(),['AAOI UW Equity','COHR UN Equity'])
+                    self.assertEqual(basket['源证券代码'].tolist(),['AAOI.O','COHR.N'])
+                    self.assertEqual(basket['报价币种'].tolist(),['USD','USD'])
+                    identity=resolve_order_identity('COHR UN Equity',{'ID_MIC_PRIM_EXCH':'XNYS','EQY_PRIM_EXCH_SHRT':'UN'},{'纽交所'})
+                    self.assertEqual(identity['交易市场'],'纽交所')
+
     def test_stale_baskets_are_excluded_but_seven_day_boundary_is_kept(self):
         from tail_index.indexdata import discover_indices
         session = Session()

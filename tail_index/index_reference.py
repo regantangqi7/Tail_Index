@@ -207,11 +207,12 @@ def load_index_basket(index_code, as_of, website_dir):
     if item['provider'] == 'ccx':
         original['源证券代码'] = original['证券代码']
         tickers = original['证券代码'].astype('string').str.strip().str.upper()
-        symbols = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*)\.O$', expand=False)
-        if symbols.isna().any():
-            unsupported = tickers.loc[symbols.isna()].tolist()
+        # RIC .O为纳斯达克，.N为纽交所；不能把所有CCX成分都改成UW。
+        parsed = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*)\.(O|N)$', expand=True)
+        if parsed.isna().any(axis=1).any():
+            unsupported = tickers.loc[parsed.isna().any(axis=1)].tolist()
             raise ValueError(f'{index_code}清单存在尚未映射的CCX证券代码：{unsupported}')
-        original['证券代码'] = symbols + ' UW Equity'
+        original['证券代码'] = parsed[0] + parsed[1].map({'O':' UW Equity','N':' UN Equity'})
     basket,exits=active_basket(original,index_code)
     currencies=[]
     for _,row in basket.iterrows():
