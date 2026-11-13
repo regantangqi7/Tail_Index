@@ -24,7 +24,7 @@ def read_template_markets(template_path):
 
 
 def resolve_order_identity(ticker, quote, allowed_markets=None):
-    """彭博主交易所MIC与简称须互相一致，且与明确交易所的证券代码一致。"""
+    """先核实MIC与简称；纳斯达克UW/UQ板块代码兼容，跨交易所仍须一致。"""
     match = re.fullmatch(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|KP) Equity',str(ticker))
     if not match:
         raise ValueError(f'尚未支持或需核对导入代码格式：{ticker}')
@@ -47,7 +47,8 @@ def resolve_order_identity(ticker, quote, allowed_markets=None):
     codes,market = rules[mic]
     if primary not in codes:
         raise ValueError(f'{ticker}主交易所MIC与简称冲突：{mic}/{primary}')
-    if match[2]!='US' and match[2]!=primary:
+    nasdaq_segment=(mic in {'XNGS','XNMS','XNAS'} and match[2] in {'UW','UQ'} and primary in {'UW','UQ'})
+    if match[2]!='US' and match[2]!=primary and not nasdaq_segment:
         raise ValueError(f'清单代码{ticker}与彭博主交易所{primary}/{mic}冲突，请先核对。')
     if allowed_markets is not None and market not in allowed_markets:
         raise ValueError(f'{ticker}对应市场“{market}”不在原模板允许列表内。')

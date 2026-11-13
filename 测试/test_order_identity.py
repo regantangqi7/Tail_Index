@@ -11,6 +11,44 @@ except ImportError:
     resolve_order_identity=read_template_markets=None
 
 class OrderIdentityTests(unittest.TestCase):
+    def test_nasdaq_segments_are_compatible_within_verified_nasdaq_exchange(self):
+        for suffix,mic,primary in [('UW','XNMS','UQ'),('UQ','XNGS','UW'),('UW','XNAS','UQ')]:
+            with self.subTest(suffix=suffix,mic=mic):
+                r=resolve_order_identity('AAOI '+suffix+' Equity',
+                    {'ID_MIC_PRIM_EXCH':mic,'EQY_PRIM_EXCH_SHRT':primary},{'纳斯达克'})
+                self.assertEqual(r['证券代码'],'AAOI')
+                self.assertEqual(r['交易市场'],'纳斯达克')
+                self.assertEqual(r['彭博主交易所'],primary)
+
+    def test_segment_tolerance_does_not_relax_other_exchange_checks(self):
+        for ticker,mic,primary in [('AAOI UW Equity','XNGS','UQ'),
+                                   ('AAOI UN Equity','XNMS','UQ'),
+                                   ('AAOI UW Equity','XNYS','UN'),
+                                   ('AAOI UP Equity','XNYS','UN')]:
+            with self.subTest(ticker=ticker,mic=mic),self.assertRaisesRegex(ValueError,'冲突'):
+                resolve_order_identity(ticker,{'ID_MIC_PRIM_EXCH':mic,'EQY_PRIM_EXCH_SHRT':primary},
+                                       {'纳斯达克','纽交所'})
+
+    def test_ccx_nasdaq_segment_can_calculate_and_export_native_orders(self):
+        from tail_index.orders import calculate_orders,export_template
+        from openpyxl import load_workbook
+        basket=pd.DataFrame({'证券代码':['AAOI UW Equity','COHR UN Equity'],
+                             '清单股数':[2,1],'调整后开盘参考价':[10,20]})
+        quotes=pd.DataFrame({'PX_LAST':[10,20],'CRNCY':['USD','USD'],
+            'ID_MIC_PRIM_EXCH':['XNMS','XNYS'],'EQY_PRIM_EXCH_SHRT':['UQ','UN']},
+            index=['AAOI UW Equity','COHR UN Equity'])
+        detail,_=calculate_orders(basket,quotes,'CCX45479 Index','份数',3,'USD',{'纳斯达克','纽交所'})
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'orders.xlsx'
+            export_template(detail,path,ROOT/'输入/境外委托导入模板.xlsx','买入','市价','否')
+            b=load_workbook(path,data_only=True)
+            self.assertEqual(b['委托信息']['A2'].value,'AAOI')
+            self.assertEqual(b['委托信息']['B2'].value,'纳斯达克')
+            self.assertEqual(b['委托信息']['F2'].value,6)
+            self.assertEqual(b['委托信息']['A3'].value,'COHR')
+            self.assertEqual(b['委托信息']['B3'].value,'纽交所')
+            b.close()
+
     def setUp(self):
         self.assertTrue(callable(resolve_order_identity),'缺少模板交易所核对模块')
 
