@@ -116,14 +116,22 @@ def show(result,root):
     if '调整导入说明' in result.tables:
         display(Markdown('**建议调整与导入状态**'))
         display(result.tables['调整导入说明'].style.format(na_rep='—',escape='html'))
+        conflict=result.tables.get('账户库存差异')
+        if conflict is not None and not conflict.empty:
+            display(Markdown('**账户与成交流水尚未对上。** 请更新覆盖已完成调仓的系统持仓，或核查剩余组合归集。以下差异仅供核对，不是买卖建议。'))
+            display(conflict.style.format(precision=6,na_rep='—',escape='html'))
         for name in ('账户建议调整','建议调整汇总'):
             if name in result.tables:
                 scope=('按本日系统实际持仓，是日常导入依据' if name=='账户建议调整' else
-                       '按客户历史成交流水核对；独立对冲调仓后可能尚未更新，不直接据此下单')
+                       '按业务总持仓核对，已计入实际成交的独立对冲调整和配平迁移，不含未执行建议')
                 display(Markdown(f'**{name}**：{scope}。按证券净额合并，客户间相反建议抵销；请勿重复提交。'))
                 table=result.tables[name]
+                available=not table.empty
                 table=table.loc[table['建议调整股数'].gt(0)] if '建议调整股数' in table else table
-                if table.empty: display(Markdown('没有非零建议调整。'))
+                if table.empty:
+                    display(Markdown('没有完整核对结果，暂不能判断是否需要调仓，请先处理上方缺失资料提示。' if not available else
+                                     '业务成交流水已对齐理论，无需重复调仓；账户差异仍需核查。' if conflict is not None and not conflict.empty else
+                                     '当前持仓已对齐理论取整目标，无需重复调仓。'))
                 else: display(table.style.format(precision=6,na_rep='—',escape='html'))
     basis = result.tables.get('理论清单依据')
     if basis is not None and '读取状态' in basis:
@@ -134,6 +142,10 @@ def show(result,root):
     for name in ('对冲持仓检查','对冲检查'):
         table = result.tables.get(name)
         if table is not None and not table.empty:
+            if name=='对冲检查':
+                display(Markdown('**历史成交核查**：以下为发生时的原始买卖记录，不代表当前仍有对应缺口；当前调仓数量只看上方业务汇总或账户建议。'))
+                display(table.style.format(precision=6,na_rep='—',escape='html'))
+                continue
             display(Markdown(f'### 请核查是否对冲有误：{name}（{len(table)}项）\n\n'
                              '真实成交与净空头已保留。理论股数按剩余指数份数×所用清单每份股数计算，'
                              '可交易目标按四舍五入取整股；建议仅供核查，不会自动下单。'

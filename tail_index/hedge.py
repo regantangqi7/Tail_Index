@@ -91,5 +91,8 @@ def inventory_checks(root,as_of,tables):
     else:
         sources.extend({'指数代码':code,'读取状态':f'未采用：缺少本日网站缓存{as_of}.zip'} for code in active)
     tables['对冲持仓检查']=position_checks(positions,tables['客户指数股票持仓'],pd.DataFrame(components))
+    if '独立调整成交' in tables and not tables['独立调整成交'].empty:
+        from .adjustments import retain_allocation_checks
+        retain_allocation_checks(tables)
     tables['理论清单依据']=pd.DataFrame(sources,columns=None if sources else ['指数代码','理论清单日期','读取状态'])
     return pd.DataFrame(components)

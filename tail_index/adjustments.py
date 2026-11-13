@@ -20,14 +20,14 @@ def integer(value,label):
     return number
 
 
-def plan_adjustments(target,current,markets):
+def plan_adjustments(target,current,markets,*,require_market=True):
     """证券层面目标减实际；卖出跨零时将平多与沽空分开，避免沽空标识错误。"""
     summary,orders=[],[]
     for ticker in sorted(set(target)|set(current)):
         actual=integer(current.get(ticker,0),ticker+'实际股数')
         goal=integer(target.get(ticker,0),ticker+'目标股数');delta=goal-actual
         market=markets.get(ticker)
-        if delta and not market: raise ValueError(f'{ticker}缺少已核验的交易市场，不按证券后缀猜测')
+        if delta and not market and require_market: raise ValueError(f'{ticker}缺少已核验的交易市场，不按证券后缀猜测')
         summary.append({'证券代码':ticker,'交易市场':market,'实际股数':actual,'理论取整股数':goal,
                         '建议方向':'买入' if delta>0 else '卖出' if delta<0 else '无需调整',
                         '建议调整股数':abs(delta),'建议净调整股数':delta,'调整后股数':actual+delta,
@@ -70,22 +70,46 @@ def export_adjustment_template(orders,output_path,template_path,price_type='MOC'
     return output_path
 
 
+def theoretical_positions(positions,components):
+    from decimal import ROUND_HALF_UP
+    active=positions.loc[positions['指数份数'].ne(0)]
+    present=set(components['指数代码']) if '指数代码' in components else set()
+    missing=set(active['指数代码'])-present
+    if missing: raise ValueError(f'缺少本日理论清单：{sorted(missing)}；仅保留库存核查，不生成完整调整建议')
+    target={};raw={}
+    for _,r in active.iterrows():
+        for _,c in components.loc[components['指数代码'].eq(r['指数代码'])].iterrows():
+            ticker=c['证券代码'];qty=Decimal(str(r['指数份数']))*Decimal(str(c['每份指数股数']))
+            raw[ticker]=raw.get(ticker,Decimal(0))+qty
+            target[ticker]=target.get(ticker,Decimal(0))+qty.quantize(Decimal(1),rounding=ROUND_HALF_UP)
+    return target,raw
+
+
+def retain_allocation_checks(tables):
+    """未分配调整不改写客户账；归属差异不能作为另一张交易建议。"""
+    old=tables.get('对冲持仓检查')
+    if old is not None and '客户名称' in old:
+        tables['客户归属核查']=old.rename(columns={'建议方向':'归属差异方向','建议调整股数':'归属差异股数'}).copy()
+        tables['客户归属核查']['提示']='独立调整尚未分配客户/指数；仅核查归属记录，不据此下单'
+        tables['对冲持仓检查']=pd.DataFrame(columns=['证券代码','实际股数','理论取整股数','建议方向','建议调整股数'])
+
+
+def current_checks(tables,summary,raw=None,basis='业务汇总（含已成交独立调整）'):
+    checks=summary.loc[summary['建议调整股数'].gt(0)].copy()
+    if raw is not None: checks['理论股数']=checks['证券代码'].map(raw).fillna(0)
+    checks['核对口径']=basis
+    checks['提示']='当前净持仓与理论取整目标有差异，请核查后处理'
+    tables['对冲持仓检查']=checks
+
+
 def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfolio='600180'):
     """流水建议每次生成；本日系统持仓另作账户建议，防止调仓后仍用旧流水重复下单。"""
     from .reports import rows,day,sha256
     from .quota import GAMS_MARKETS
-    from decimal import ROUND_HALF_UP
-    positions=tables['客户指数持仓'];active=positions.loc[positions['指数份数'].ne(0)]
-    present=set(components['指数代码']) if '指数代码' in components else set()
-    missing=set(active['指数代码'])-present
-    if missing: raise ValueError(f'缺少本日理论清单：{sorted(missing)}；仅保留库存核查，不生成完整调整建议')
-    target={};markets={};groups={}
+    target,raw_target=theoretical_positions(tables['客户指数持仓'],components)
+    markets={};groups={}
     if '市场组' in components:
         for _,c in components.iterrows(): groups.setdefault(c['证券代码'],set()).add(c['市场组'])
-    for _,r in active.iterrows():
-        for _,c in components.loc[components['指数代码'].eq(r['指数代码'])].iterrows():
-            ticker=c['证券代码'];qty=Decimal(str(r['指数份数']))*Decimal(str(c['每份指数股数']))
-            target[ticker]=target.get(ticker,Decimal(0))+qty.quantize(Decimal(1),rounding=ROUND_HALF_UP)
     stocks=tables['股票成交']
     if '交易市场' in stocks:
         for _,r in stocks.sort_values(['日期','源行'],kind='stable').iterrows():
@@ -96,9 +120,13 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
                 markets[r['证券代码']]=market
     if any(len(v)>1 for v in groups.values()): raise ValueError('同名证券存在跨市场组记录，请按市场拆分，不能按代码合并')
     current=tables['汇总股票持仓'].set_index('证券代码')['证券数量'].to_dict()
-    summary,_=plan_adjustments(target,current,{**dict.fromkeys(set(target)|set(current),'未取得市场'),**markets})
+    summary,_=plan_adjustments(target,current,markets,require_market=False)
     tables['建议调整汇总']=summary
-    if not position_file: return None,'未生成导入：请提供本日系统组合持仓，不能按旧成交流水判断调仓是否已执行'
+    unallocated=tables.get('独立调整成交')
+    if unallocated is not None and not unallocated.empty:
+        retain_allocation_checks(tables)
+        current_checks(tables,summary,raw_target)
+    if not position_file: return None,'业务汇总已计入真实独立调整；可导入的账户建议仍需本日系统持仓核对，未生成导入文件'
     path=Path(position_file)
     if not path.is_absolute(): path=Path(root)/path
     from zipfile import BadZipFile
@@ -127,8 +155,17 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
             raise ValueError(f'{ticker}账户持仓证券类别{r.get("证券类别")}未支持，不能默认为零持仓')
         if ticker in account: raise ValueError(f'{ticker}账户持仓存在重复或跨市场记录，请拆分核对')
         account[ticker]=integer(r['当前数量'],ticker+'账户持仓');markets[ticker]=market
+    if unallocated is not None and not unallocated.empty:
+        differences=[{'证券代码':t,'业务已入账股数':integer(current.get(t,0),t+'业务持仓'),
+                      '系统文件股数':account.get(t,Decimal(0)),
+                      '系统减业务股数':account.get(t,Decimal(0))-integer(current.get(t,0),t+'业务持仓')}
+                     for t in sorted(scope) if account.get(t,Decimal(0))!=integer(current.get(t,0),t+'业务持仓')]
+        if differences:
+            tables['账户库存差异']=pd.DataFrame(differences)
+            return None,'未生成导入：系统持仓与已入账成交不一致，请确认文件是否覆盖已完成调整及组合归集；不按差异重复下单'
     account_summary,orders=plan_adjustments({k:target.get(k,0) for k in scope},account,markets)
     tables['账户建议调整']=account_summary
+    current_checks(tables,account_summary,raw_target,basis='本日系统账户实际持仓')
     tables['调整持仓来源']=pd.DataFrame([{'源文件':path.name,'SHA256':digest,'组合编号':portfolio,'持仓日':as_of}])
     if sha256(path)!=digest: raise ValueError('读取期间系统持仓已变化，请重新运行')
     return orders,'账户建议以本日系统持仓为准；需先完成内部调组合并更新持仓，再生成可导入文件'

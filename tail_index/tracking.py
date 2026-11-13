@@ -79,7 +79,16 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
     adjustments=getattr(reports,'adjustment_trades',None)
     if adjustments is not None and not adjustments.empty:
         from .hedge_adjustments import adjustment_pnl
+        from .adjustments import theoretical_positions,plan_adjustments,retain_allocation_checks,current_checks
         from decimal import Decimal
+        retain_allocation_checks(result)
+        detail.rename(columns={'建议方向':'归属差异方向','建议调整股数':'归属差异股数'},inplace=True)
+        for frame in (clients,total):frame['归属口径']='客户/指数原账，未分配独立调整；不据此生成交易'
+        target,raw_target=theoretical_positions(holdings['客户指数持仓'],components)
+        current=holdings['汇总股票持仓'].set_index('证券代码')['证券数量'].to_dict()
+        summary,_=plan_adjustments(target,current,{},require_market=False)
+        result['建议调整汇总']=summary
+        current_checks(result,summary,raw_target)
         overlay=adjustment_pnl(adjustments,prices.to_dict())
         base=sum((Decimal(str(v)) for v in clients['业务累计盈亏USD']),Decimal(0))
         extra=overlay['累计盈亏USD'].sum()
@@ -95,6 +104,7 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
         adjusted['收盘价USD']=adjusted['证券代码'].map(prices)
         adjusted['调整后股票市值USD']=[Decimal(str(q))*Decimal(str(prices[t])) if q else Decimal(0)
                                      for t,q in zip(adjusted['证券代码'],adjusted['证券数量'])]
+        adjusted=adjusted.merge(summary[['证券代码','理论取整股数','建议方向','建议调整股数']],on='证券代码',how='left',validate='one_to_one')
         result={'业务损益总览':overview,**result,'未分配调整损益':overlay,
                 '调整后逐股持仓':adjusted,'独立调整成交':adjustments.copy()}
     return result

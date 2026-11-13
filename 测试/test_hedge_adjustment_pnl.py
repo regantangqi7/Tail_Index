@@ -84,3 +84,7 @@ class AdjustmentPnlTests(unittest.TestCase):
         missing=result['调整后逐股持仓'].set_index('证券代码').loc['NEW']
         self.assertEqual(missing['证券数量'],0)
         self.assertGreater(missing['理论证券数量'],0)
+        current=result['对冲持仓检查'].set_index('证券代码')
+        self.assertIn('NEW',current.index)
+        self.assertGreater(current.loc['NEW','建议调整股数'],0)
+        self.assertNotIn('建议调整股数',result['客户归属核查'])
