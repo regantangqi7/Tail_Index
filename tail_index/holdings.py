@@ -111,8 +111,11 @@ def build_holdings(reports):
         if '指数代码' in out: out.insert(out.columns.get_loc('指数代码'), '指数名称',out['指数代码'].map(names))
         return out.rename(columns={'净数量':'指数份数' if quantity=='交易份数' else '证券数量'})
 
+    adjustments=getattr(reports,'adjustment_trades',None)
+    all_stocks=(pd.concat([reports.stock_trades,adjustments],ignore_index=True)
+                if adjustments is not None and not adjustments.empty else reports.stock_trades)
     tables = {'汇总指数持仓':aggregate(reports.index_trades,['指数代码'],'交易份数'),
-            '汇总股票持仓':aggregate(reports.stock_trades,['证券代码'],'交易数量'),
+            '汇总股票持仓':aggregate(all_stocks,['证券代码'],'交易数量'),
             '客户指数持仓':aggregate(reports.index_trades,['客户名称','指数代码'],'交易份数'),
             '客户指数股票持仓':aggregate(reports.stock_trades,['客户名称','指数代码','证券代码'],'交易数量'),
             '指数成交':reports.index_trades.copy(),'股票成交':reports.stock_trades.copy(),
@@ -127,6 +130,8 @@ def build_holdings(reports):
     from .hedge import execution_warnings,position_checks
     tables['对冲检查'] = execution_warnings(reports.stock_trades)
     tables['对冲持仓检查'] = position_checks(tables['客户指数持仓'],tables['客户指数股票持仓'])
+    if adjustments is not None and not adjustments.empty:
+        tables['独立调整成交']=adjustments.copy()
     if reports.raw_checks is not None and not reports.raw_checks.empty:
         tables['原始明细核对']=reports.raw_checks.copy()
     return tables

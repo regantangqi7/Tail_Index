@@ -72,7 +72,29 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
                     [c for c in clients if c not in ['客户名称',*first]]]
     checks=position_checks(holdings['客户指数持仓'],holdings['客户指数股票持仓'],components)
     detail=detail.merge(checks[keys+['理论取整股数','建议方向','建议调整股数']],on=keys,how='left',validate='one_to_one')
-    return {'汇总指数跟踪':total,'客户指数跟踪':clients,'客户逐股偏差':detail,
+    result={'汇总指数跟踪':total,'客户指数跟踪':clients,'客户逐股偏差':detail,
             '对冲检查':holdings['对冲检查'],'对冲持仓检查':checks,
             '指数本金批次':holdings['指数本金批次'],'指数本金核销':holdings['指数本金核销'],
             '双回报核对':reports.checks,'来源文件':reports.sources}
+    adjustments=getattr(reports,'adjustment_trades',None)
+    if adjustments is not None and not adjustments.empty:
+        from .hedge_adjustments import adjustment_pnl
+        from decimal import Decimal
+        overlay=adjustment_pnl(adjustments,prices.to_dict())
+        base=sum((Decimal(str(v)) for v in clients['业务累计盈亏USD']),Decimal(0))
+        extra=overlay['累计盈亏USD'].sum()
+        overview=pd.DataFrame([{'估值日':pd.Timestamp(str(as_of)),
+            '客户已归属业务累计盈亏USD':base,'未分配调整累计盈亏USD':extra,
+            '调整后业务累计盈亏USD':base+extra,
+            '归属口径':'独立调整未分配客户/指数；子账盈亏单列，不重写客户指数结算价'}])
+        adjusted=holdings['汇总股票持仓'][['证券代码','证券数量']].copy()
+        theory=expected.groupby('证券代码',as_index=False)['理论证券数量'].sum()
+        adjusted=adjusted.merge(theory,on='证券代码',how='outer',validate='one_to_one')
+        adjusted[['证券数量','理论证券数量']]=adjusted[['证券数量','理论证券数量']].fillna(0)
+        adjusted['数量偏差']=adjusted['证券数量'].astype(float)-adjusted['理论证券数量']
+        adjusted['收盘价USD']=adjusted['证券代码'].map(prices)
+        adjusted['调整后股票市值USD']=[Decimal(str(q))*Decimal(str(prices[t])) if q else Decimal(0)
+                                     for t,q in zip(adjusted['证券代码'],adjusted['证券数量'])]
+        result={'业务损益总览':overview,**result,'未分配调整损益':overlay,
+                '调整后逐股持仓':adjusted,'独立调整成交':adjustments.copy()}
+    return result

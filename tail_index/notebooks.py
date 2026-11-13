@@ -32,7 +32,7 @@ ADJUSTMENT_PORTFOLIO = "600180"
 ADJUSTMENT_PRICE_TYPE = "MOC"    # MOC / 市价
 ''',
      'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR, adjustment_as_of=ADJUSTMENT_AS_OF, position_file=POSITION_FILE, export_adjustment_import=EXPORT_ADJUSTMENT_IMPORT, adjustment_portfolio=ADJUSTMENT_PORTFOLIO, adjustment_price_type=ADJUSTMENT_PRICE_TYPE)'),
-    ('02_持仓跟踪', '独立读取双回报，按指定日收盘价展示移动加权平均盈亏、FIFO剩余名义本金；提示对冲异常、理论股数及建议买卖调整数量。',
+    ('02_持仓跟踪', '按指定日收盘价跟踪；原客户指数账保留，独立对冲调整及组合迁移真实成交单列未分配损益，并在业务损益总览合计；汇总股票持仓含独立调整，客户归属暂不改写。',
 '''AS_OF = "20261026"             # 收盘估值日；只接受该日价格
 REPORT_DIR = "输入/成交回报"
 INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、价格日期、来源

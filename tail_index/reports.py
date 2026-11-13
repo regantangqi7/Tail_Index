@@ -21,6 +21,7 @@ class Reports:
     checks: pd.DataFrame
     sources: pd.DataFrame
     raw_checks: pd.DataFrame = None
+    adjustment_trades: pd.DataFrame = None
 
 
 def number(value, label):
@@ -369,6 +370,22 @@ def load_reports(folder, cutoff_date, *, aliases=None):
     if not files: raise ValueError('截至指定日期没有配套成交回报，请放入输入/成交回报')
     indices, securities, checks, audits = [], [], [], []
     for business_day in sorted({key[0] for key in files}):
+        if (business_day,'原始股票') in files:
+            from .hedge_adjustments import TAGS
+            candidate=files[business_day,'原始股票'][0]
+            records,_=execution_rows_for_day(candidate,business_day)
+            notes={str(r.get('备注') or '').strip().upper() for _,r in records}
+            tagged=any(str(r.get('备注') or '').strip() in TAGS for _,r in records)
+            index_notes=any(re.match(r'^(?:NU\d|MX|SOL|CCX)',n) or re.fullmatch(r'[A-Z0-9]+_[1-9][0-9]*',n) for n in notes)
+            index_swaps=False
+            if (business_day,'互换') in files:
+                for _,r in rows(files[business_day,'互换'][0],'隔夜成交回报'):
+                    code=str(r.get('代码') or '').strip().upper();name=str(r.get('证券简称') or '').strip().upper()
+                    index_swaps |= bool(re.fullmatch(r'(?:NU\d+[A-Z0-9]*|SOL[A-Z0-9]+)',code) or
+                                        (code.startswith('MX') and (name==code or 'MSCI' in name or code in notes)))
+            if tagged and not index_notes and not index_swaps:
+                # 独立股票调仓日不生成客户指数交易，也不要求伪造隔夜回报。
+                continue
         if (business_day,'互换') not in files: raise ValueError(f'{business_day}缺少配套互换回报')
         is_raw=(business_day,'原始股票') in files
         if not is_raw and (business_day,'股票') not in files:raise ValueError(f'{business_day}缺少配套股票回报（现货委托明细或旧股票回报）')
@@ -481,7 +498,14 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 '股票输入类型':'现货委托明细' if is_raw else '旧股票成交回报'})
         unmatched = set(relevant)-used
         if unmatched: raise ValueError(f'{swap_path.name}相关指数存在未配对互换行{sorted(unmatched)}，检查缺少股票成交或重复互换')
+    from .hedge_adjustments import load_adjustments
+    adjustments=load_adjustments([(d,path) for (d,kind),(path,_) in files.items() if kind=='原始股票'])
+    raw_audit=pd.concat(audits,ignore_index=True) if audits else pd.DataFrame()
+    if not adjustments.empty and not raw_audit.empty:
+        adopted=set(zip(adjustments['源文件'],adjustments['源行']))
+        selected=[(f,n) in adopted for f,n in zip(raw_audit['源文件'],raw_audit['源行'])]
+        raw_audit.loc[selected,'读取状态']='已采用：独立调整，未分配客户/指数'
     for key,(path,digest) in files.items():
         if sha256(path) != digest: raise ValueError(f'读取期间回报已变化：{path.name}，请重新运行')
     return Reports(pd.DataFrame(indices),pd.DataFrame(securities),pd.DataFrame(checks),pd.DataFrame(sources),
-                   pd.concat(audits,ignore_index=True) if audits else pd.DataFrame())
+                   raw_audit,adjustments)

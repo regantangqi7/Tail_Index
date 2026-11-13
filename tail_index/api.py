@@ -144,6 +144,9 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
     client_stocks = holdings['客户指数股票持仓']
     for symbol in client_stocks.loc[client_stocks['证券数量'].ne(0),'证券代码'].unique():
         stock_links.setdefault(symbol,symbol+' US Equity')
+    all_stocks=holdings['汇总股票持仓']
+    for symbol in all_stocks.loc[all_stocks['证券数量'].ne(0),'证券代码'].unique():
+        stock_links.setdefault(symbol,symbol+' US Equity')
     manual = resolve(root,index_close_file,index_close_file) if index_close_file else ''
     iq,sq = closing_prices(root,as_of,codes,stock_links,refresh=refresh_quotes,manual_indices=manual,
                           host=bbg_host,port=bbg_port)
@@ -159,7 +162,9 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
         '绝对误差先在客户、指数、证券明细取绝对值再加总，bps以指数市值绝对值为分母；'
         '零指数市值的bps留空。成本按原回报金额移动加权平均，按日期及原回报行序处理；'
         '业务盈亏=正股对冲盈亏−客户指数盈亏，分别展示已实现、未实现及累计盈亏；'
-        '已平仓历史继续保留。仅含交易价差，不含未提供的手续费、融资、分红及公司行动。',output_dir)
+        '已平仓历史继续保留。独立对冲调整及组合迁移按实际成交单列未分配损益，并在业务损益总览合计；'
+        '客户/指数表仍仅含已归属成交，不把调整损益重复加到每个指数。迁移两边股数必须配平，净价差按实际金额计算。'
+        '仅含交易价差，不含手续费、融资、分红及未提供的公司行动。',output_dir)
 
 
 def live_context(root,as_of,index_code,refresh_web,host,port,order_fields=False):
