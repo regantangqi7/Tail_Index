@@ -43,4 +43,3 @@ class CurrentChecksTests(unittest.TestCase):
                 text='\n'.join(str(x.args[0].data) for x in display.call_args_list if hasattr(x.args[0],'data') and isinstance(x.args[0].data,str))
                 self.assertIn('无需重复调仓',text)
                 self.assertNotIn('请核查是否对冲有误：对冲检查',text)
-
