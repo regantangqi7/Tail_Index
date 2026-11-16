@@ -58,7 +58,10 @@ def inventory(root,as_of,*,report_dir='',output_dir='',adjustment_as_of=None,pos
     automatic=as_of is None
     cutoff=datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d') if automatic else day(required(as_of,'库存截止日 AS_OF'))
     data = reports(root,cutoff,report_dir)
-    latest=pd.Timestamp(data.index_trades['日期'].max()).strftime('%Y%m%d')
+    traded_dates=[pd.Timestamp(data.index_trades['日期'].max())]
+    if data.adjustment_trades is not None and not data.adjustment_trades.empty:
+        traded_dates.append(pd.Timestamp(data.adjustment_trades['日期'].max()))
+    latest=max(traded_dates).strftime('%Y%m%d')
     as_of=latest if automatic else cutoff
     tables=build_holdings(data)
     from .hedge import inventory_checks

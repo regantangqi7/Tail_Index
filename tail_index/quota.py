@@ -36,7 +36,11 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
             try: qty=Decimal(str(row.get('成交数量')))
             except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{path.name}!{n}成交数量无效') from exc
             if not qty.is_finite() or qty<0: raise ValueError(f'{path.name}!{n}成交数量无效')
-            if not qty: continue
+            if not qty:
+                try: amount=Decimal(str(row.get('成交金额')))
+                except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{path.name}!{n}成交金额无效') from exc
+                if not amount.is_finite() or amount!=0: raise ValueError(f'{path.name}!{n}零成交数量不能带有成交金额')
+                continue
             execution_dates(row,date,f'{path.name}!{n}')
             direction=str(row.get('委托方向')).strip()
             registered = day_trades.loc[day_trades['指数代码'].eq(code)]

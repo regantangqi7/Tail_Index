@@ -12,6 +12,8 @@ from openpyxl import load_workbook
 
 INDEX_COLUMNS = ['日期','客户名称','指数名称','指数代码','买卖方向','交易份数','交易金额','指数点位','指数流水编号']
 STOCK_COLUMNS = ['日期','客户名称','指数名称','指数代码','证券代码','买卖方向','交易数量','交易均价','交易金额','股票流水编号','指数流水编号']
+SWAP_REQUIRED={'代码','证券简称','交易方向','数量','成交均价','成交金额','交易对手'}
+RAW_REQUIRED={'业务日期','委托序号','委托类型','证券代码','交易市场','委托方向','委托数量','成交数量','成交金额','备注','币种'}
 
 
 @dataclass
@@ -48,7 +50,7 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def rows(path, sheet=None):
+def rows(path, sheet=None, *, required_columns=None):
     book = load_workbook(path, read_only=True, data_only=True)
     try:
         if sheet is None and len(book.sheetnames) != 1:
@@ -61,6 +63,8 @@ def rows(path, sheet=None):
         raw = list(selected.values)
         if not raw: raise ValueError(f'{path.name}为空文件')
         header = [str(v).strip() if v is not None else '' for v in raw[0]]
+        if required_columns and not set(required_columns).issubset(header):
+            raise ValueError(f'{path.name}缺少必要字段：{sorted(set(required_columns)-set(header))}')
         if len(set(v for v in header if v)) != len([v for v in header if v]):
             raise ValueError(f'{path.name}存在重复列名')
         return [(n, dict(zip(header, row))) for n, row in enumerate(raw[1:], 2)
@@ -71,7 +75,7 @@ def rows(path, sheet=None):
 
 def execution_rows_for_day(path, business_day):
     """跨日导出只处理文件名对应业务日；其他业务日原行显式留在核对表。"""
-    records=rows(path)
+    records=rows(path,required_columns=RAW_REQUIRED)
     dates={day(r['业务日期']) for _,r in records if r.get('业务日期') is not None}
     if dates and business_day not in dates: raise ValueError(f'{path.name}不包含文件名对应业务日期{business_day}')
     if len(dates)<=1: return records,pd.DataFrame()
@@ -86,10 +90,10 @@ def execution_rows_for_day(path, business_day):
     return selected,pd.DataFrame(audit)
 
 
-def stock_rows(path, business_day):
+def stock_rows(path, business_day, *, allow_empty=False):
     required = {'业务日期','证券代码','委托方向','成交数量','成交金额','备注','客户名称'}
     result = []
-    for n, row in rows(path):
+    for n, row in rows(path,required_columns=required):
         label = f'{path.name}!{n}'
         if not required.issubset(row) or any(row.get(k) is None or not str(row[k]).strip() for k in required):
             raise ValueError(f'{label}缺少股票回报字段')
@@ -109,8 +113,8 @@ def stock_rows(path, business_day):
             客户名称=str(row['客户名称']).strip(), 指数代码=parsed[1], 备注=remark,
             买卖方向=direction, 证券代码=ticker, 交易数量=qty,
             交易金额=number(row['成交金额'],label+'成交金额'), 源文件=path.name, 源行=n))
-    if not result: raise ValueError(f'{path.name}没有成交，无成交日无需放入空回报')
-    return pd.DataFrame(result)
+    if not result and not allow_empty: raise ValueError(f'{path.name}没有成交，无成交日无需放入空回报')
+    return pd.DataFrame(result,columns=['日期','客户名称','指数代码','备注','买卖方向','证券代码','交易数量','交易金额','源文件','源行'])
 
 
 def execution_dates(row, business_day, label):
@@ -249,8 +253,7 @@ def load_index_reports(folder, cutoff_date, codes, *, aliases=None):
         if not duplicate: files[date]=(path,digest)
     if not files: raise ValueError('截至指定日没有隔夜成交回报，无法确认MSCI已占用库存；请放入输入/成交回报')
     for date,(path,digest) in sorted(files.items()):
-        data=rows(path,'隔夜成交回报')
-        if not data or not required.issubset(data[0][1]): raise ValueError(f'{path.name}缺少互换回报必要字段')
+        data=rows(path,'隔夜成交回报',required_columns=required)
         for n,row in data:
             code=str(row['代码']).strip().upper().removesuffix(' INDEX')
             if code not in codes: continue
@@ -370,47 +373,53 @@ def load_reports(folder, cutoff_date, *, aliases=None):
     if not files: raise ValueError('截至指定日期没有配套成交回报，请放入输入/成交回报')
     indices, securities, checks, audits = [], [], [], []
     for business_day in sorted({key[0] for key in files}):
+        swap_data=(rows(files[business_day,'互换'][0],'隔夜成交回报',required_columns=SWAP_REQUIRED)
+                   if (business_day,'互换') in files else [])
+        def index_swap(row,notes=()):
+            code=str(row.get('代码') or '').strip().upper().removesuffix(' INDEX')
+            name=str(row.get('证券简称') or '').strip().upper()
+            return bool(re.fullmatch(r'(?:NU\d+[A-Z0-9]*|SOL[A-Z0-9]+|CCX[A-Z0-9]+)',code) or
+                        (code.startswith('MX') and (name==code or 'MSCI' in name or code in notes)))
+        notes=set()
+        raw=None
+        legacy_day=None
         if (business_day,'原始股票') in files:
-            from .hedge_adjustments import TAGS
             candidate=files[business_day,'原始股票'][0]
-            records,_=execution_rows_for_day(candidate,business_day)
-            notes={str(r.get('备注') or '').strip().upper() for _,r in records}
-            tagged=any(str(r.get('备注') or '').strip() in TAGS for _,r in records)
-            index_notes=any(re.match(r'^(?:NU\d|MX|SOL|CCX)',n) or re.fullmatch(r'[A-Z0-9]+_[1-9][0-9]*',n) for n in notes)
-            index_swaps=False
-            if (business_day,'互换') in files:
-                for _,r in rows(files[business_day,'互换'][0],'隔夜成交回报'):
-                    code=str(r.get('代码') or '').strip().upper();name=str(r.get('证券简称') or '').strip().upper()
-                    index_swaps |= bool(re.fullmatch(r'(?:NU\d+[A-Z0-9]*|SOL[A-Z0-9]+)',code) or
-                                        (code.startswith('MX') and (name==code or 'MSCI' in name or code in notes)))
-            if tagged and not index_notes and not index_swaps:
-                # 独立股票调仓日不生成客户指数交易，也不要求伪造隔夜回报。
+            raw,other_days=execution_rows_for_day(candidate,business_day)
+            notes={str(r.get('备注') or '').strip().upper().split('_')[0] for _,r in raw}
+            relevant_codes={str(r['代码']).strip().upper().removesuffix(' INDEX') for _,r in swap_data if index_swap(r,notes)}
+            relevant_codes.update(str(r.get('备注') or '').strip().upper().split('_')[0] for _,r in raw
+                if re.match(r'^(?:NU\d|MX|SOL|CCX)',str(r.get('备注') or '').strip().upper()) or
+                   re.fullmatch(r'[A-Z0-9]+_[1-9][0-9]*',str(r.get('备注') or '').strip().upper()))
+            stock,audit=raw_execution_rows(candidate,business_day,relevant_codes,'USD',source_rows=raw)
+            audits.append(audit)
+            if not other_days.empty:audits.append(other_days)
+            if stock.empty:
+                if any(index_swap(r,notes) for _,r in swap_data):
+                    raise ValueError(f'{candidate.name}没有指数实际成交，但隔夜有指数交易，请补齐配套股票回报')
+                if (business_day,'股票') in files and not stock_rows(files[business_day,'股票'][0],business_day,allow_empty=True).empty:
+                    raise ValueError(f'{business_day}现货明细与旧股票回报成交不一致')
+                sources.append({'业务日期':business_day,'类型':'无指数成交日','源文件':candidate.name,
+                                '读取状态':'无指数成交，沿用此前库存；独立调整仍单独读取'})
                 continue
+        elif (business_day,'股票') in files:
+            legacy_day=stock_rows(files[business_day,'股票'][0],business_day,allow_empty=True)
+            if legacy_day.empty and not any(index_swap(r) for _,r in swap_data):
+                sources.append({'业务日期':business_day,'类型':'无指数成交日','源文件':files[business_day,'股票'][0].name,
+                                '读取状态':'无指数成交，沿用此前库存'})
+                continue
+        elif not any(index_swap(r) for _,r in swap_data):
+            sources.append({'业务日期':business_day,'类型':'无指数成交日','源文件':files[business_day,'互换'][0].name,
+                            '读取状态':'无指数成交，沿用此前库存'})
+            continue
         if (business_day,'互换') not in files: raise ValueError(f'{business_day}缺少配套互换回报')
         is_raw=(business_day,'原始股票') in files
         if not is_raw and (business_day,'股票') not in files:raise ValueError(f'{business_day}缺少配套股票回报（现货委托明细或旧股票回报）')
         stock_path = files[business_day,'原始股票' if is_raw else '股票'][0]
         swap_path = files[business_day,'互换'][0]
-        swaps = rows(swap_path,'隔夜成交回报')
-        required = {'代码','证券简称','交易方向','数量','成交均价','成交金额','交易对手'}
-        if not swaps or not required.issubset(swaps[0][1]):
-            raise ValueError(f'{swap_path.name}缺少互换回报必要字段')
+        swaps = swap_data
         if is_raw:
-            raw,other_days=execution_rows_for_day(stock_path,business_day)
-            # 原始明细无客户；只识别指数命名，避免把全账户普通正股成交带入库存。
-            remarked_codes={str(r.get('备注') or '').strip().upper().split('_')[0] for _,r in raw}
-            relevant_codes={str(r['代码']).strip().upper().removesuffix(' INDEX') for _,r in swaps
-                            if re.fullmatch(r'(?:NU\d+[A-Z0-9]*|SOL[A-Z0-9]+)',str(r['代码']).strip().upper())
-                            or (str(r['代码']).strip().upper().startswith('MX') and
-                                ('MSCI' in str(r['证券简称']).upper()
-                                 or str(r['证券简称']).strip().upper()==str(r['代码']).strip().upper()
-                                 or str(r['代码']).strip().upper() in remarked_codes))}
-            relevant_codes.update(str(r.get('备注') or '').strip().upper().split('_')[0] for _,r in raw
-                                  if re.fullmatch(r'[A-Z0-9]+_[1-9][0-9]*',str(r.get('备注') or '').strip().upper()))
-            stock,audit=raw_execution_rows(stock_path,business_day,relevant_codes,'USD',source_rows=raw)
-            if not other_days.empty: audits.append(other_days)
-            audits.append(audit)
-            if stock.empty:raise ValueError(f'{stock_path.name}没有可入库的指数实际成交')
+            # 原始明细已经过字段、日期、零成交金额和数量校验，不能因无成交而吞掉异常。
             if (business_day,'股票') in files:
                 legacy=stock_rows(files[business_day,'股票'][0],business_day)
                 keys=['指数代码','买卖方向','证券代码']
@@ -421,7 +430,11 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 sources.append({'业务日期':business_day,'类型':'股票选择','源文件':stock_path.name,
                                 '读取状态':'与旧股票回报一致，仅采用原始明细，不重复入库'})
         else:
-            stock=stock_rows(stock_path,business_day)
+            stock=legacy_day
+            if stock.empty:
+                if any(index_swap(r) for _,r in swaps):raise ValueError(f'{business_day}有指数隔夜成交但缺少股票成交')
+                sources.append({'业务日期':business_day,'类型':'无指数成交日','源文件':stock_path.name,'读取状态':'无指数成交，沿用此前库存'})
+                continue
             relevant_codes=set(stock['指数代码'])
         relevant, used = {}, set()
         for n,row in swaps:
@@ -507,5 +520,6 @@ def load_reports(folder, cutoff_date, *, aliases=None):
         raw_audit.loc[selected,'读取状态']='已采用：独立调整，未分配客户/指数'
     for key,(path,digest) in files.items():
         if sha256(path) != digest: raise ValueError(f'读取期间回报已变化：{path.name}，请重新运行')
+    if not indices: raise ValueError('截至指定日没有历史指数成交记录，无法从回报确认初始库存；请补充历史回报')
     return Reports(pd.DataFrame(indices),pd.DataFrame(securities),pd.DataFrame(checks),pd.DataFrame(sources),
                    raw_audit,adjustments)
