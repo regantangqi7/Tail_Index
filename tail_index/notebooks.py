@@ -113,6 +113,14 @@ def show(result,root):
     import pandas as pd
     from IPython.display import display,Markdown,FileLink
     display(Markdown('**处理完成。** '+result.message))
+    reconciliation=result.tables.get('双回报核对')
+    if reconciliation is not None and '匹配依据' in reconciliation:
+        variance=reconciliation.loc[reconciliation['匹配依据'].str.contains('对冲份数差异',na=False)]
+        if not variance.empty:
+            display(Markdown('**请核查指数份数与对冲差异。** 指数按隔夜回报入库，股票保留全部真实成交。'
+                '下表反推份数仅为股票净金额÷隔夜点位后取整的核对值，不替代成交反算。'
+                '具体买卖股数见当前建议调整；未执行的建议不会入账，实际调整后请补入现货明细，避免重复交易。'))
+            display(variance.style.format(precision=6,na_rep='—',escape='html'))
     if '调整导入说明' in result.tables:
         display(Markdown('**建议调整与导入状态**'))
         display(result.tables['调整导入说明'].style.format(na_rep='—',escape='html'))

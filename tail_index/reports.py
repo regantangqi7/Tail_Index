@@ -208,11 +208,13 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD', *, sourc
     return pd.DataFrame(result).reindex(columns=list(dict.fromkeys(columns+[k for r in result for k in r]))),pd.DataFrame(audit)
 
 
-def match_basis(stock_amount, row, label):
+def match_basis(stock_amount, row, label, *, allow_hedge_variance=False):
     """金额仅作有界配对依据；不能用股票金额改写互换份数或金额。
 
     新订单向下取整，允许股票金额比互换金额多不足一份；已存在的四舍五入
     成交也可比互换金额少至多半份。仅整数互换数量可使用该规则，且必须唯一。
+    原始明细仅有一行同指数同方向隔夜成交时，额外允许有界的对冲份数差异；
+    回报金额除隔夜点位的取整差最多2份、金额差最多5bp，原始差额小于2.5份。
     """
     if stock_amount <= 0:
         return ''
@@ -223,6 +225,12 @@ def match_basis(stock_amount, row, label):
     price = number(row['成交均价'],label+'成交均价')
     if units==units.to_integral_value() and -price/2-Decimal('.01')<=difference<price:
         return '整数份数差额匹配（保留两边原金额）'
+    if allow_hedge_variance and units==units.to_integral_value():
+        from decimal import ROUND_HALF_UP
+        implied=(stock_amount/price).quantize(Decimal(1),rounding=ROUND_HALF_UP)
+        if (abs(implied-units)<=2 and abs(difference)/price<Decimal('2.5')
+                and abs(difference)<=number(row['成交金额'],label+'成交金额')*Decimal('.0005')):
+            return '对冲份数差异匹配（唯一隔夜行；整数差不超过2份且金额差不超过5bp；按隔夜入库，核查对冲调整）'
     return ''
 
 
@@ -318,7 +326,8 @@ def raw_inventory_groups(stock, relevant, aliases, label):
         choices=[]
         for n,r in swaps:
             masks=[full] if len(swaps)==1 else range(1,full+1)
-            choices.append([(mask,match_basis(sum((a for i,a in enumerate(amounts) if mask>>i&1),Decimal(0)),r,label))
+            choices.append([(mask,match_basis(sum((a for i,a in enumerate(amounts) if mask>>i&1),Decimal(0)),r,label,
+                                             allow_hedge_variance=len(swaps)==1))
                             for mask in masks])
             choices[-1]=[(m,b) for m,b in choices[-1] if b]
         solutions=[]
@@ -476,11 +485,13 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 source_code = str(row['代码']).strip().upper().removesuffix(' INDEX')
                 if (source_code == code and str(row['交易方向']).strip() == direction
                         and aliases.get(source_client,source_client) == client):
-                    basis = match_basis(amount,row,f'互换!{n}/')
+                    single_swap=sum(str(r['代码']).strip().upper().removesuffix(' INDEX')==code and
+                                    r['交易方向']==direction for r in relevant.values())==1
+                    basis = match_basis(amount,row,f'互换!{n}/',allow_hedge_variance=is_raw and single_swap)
                     if basis: candidates.append((n,basis))
             if len(candidates) != 1:
                 raise ValueError(f'{business_day}/{client}/{remark}互换匹配{len(candidates)}行，'
-                    '请检查客户映射、方向、分笔及金额差额；整数份数仅允许向下取整不足一份或四舍五入半份的差额，禁止猜测多义匹配')
+                    '请检查客户映射、方向、分笔及金额差额；超出取整或唯一隔夜行的小额对冲份数差异范围，禁止猜测多义匹配')
             n,basis = candidates[0]
             if group['买卖方向'].ne(direction).any():
                 basis = '同备注反向对冲净额；' + basis
@@ -506,6 +517,8 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 '股票买入金额USD':sum(group.loc[group['买卖方向'].eq('买入'),'交易金额'],Decimal(0)),
                 '股票卖出金额USD':sum(group.loc[group['买卖方向'].eq('卖出'),'交易金额'],Decimal(0)),
                 '金额差额折合份数':(amount-swap_amount)/price,
+                '回报金额反推份数':(amount/price).quantize(Decimal(1),rounding='ROUND_HALF_UP'),
+                '反推与隔夜份数差':(amount/price).quantize(Decimal(1),rounding='ROUND_HALF_UP')-qty,
                 '源指数份数':qty,'源成交点位':price,'数量乘点位与金额差额USD':qty*price-swap_amount,
                 '股票行数':len(group),'互换源行':n,'客户归属依据':'隔夜回报唯一金额配对' if is_raw else '股票回报客户与隔夜映射',
                 '股票输入类型':'现货委托明细' if is_raw else '旧股票成交回报'})
