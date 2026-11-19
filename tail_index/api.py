@@ -103,10 +103,10 @@ def inventory(root,as_of,*,report_dir='',output_dir='',adjustment_as_of=None,pos
     return result
 
 
-def baskets(root,as_of,codes=None,refresh=False):
+def baskets(root,as_of,codes=None,refresh=False,*,skip_unmapped=False):
     from .website import ensure_snapshot
     from .indexdata import discover_indices
-    from .index_reference import load_index_basket
+    from .index_reference import load_index_basket,UnmappedSecurityError
     folder = Path(root)/'缓存/网站'
     snapshot = ensure_snapshot(folder,as_of,refresh=refresh)
     excluded = []
@@ -115,13 +115,22 @@ def baskets(root,as_of,codes=None,refresh=False):
     if not requested: raise ValueError('没有需要读取的指数')
     output,records = {},list(excluded) if codes is None else []
     for code in requested:
-        basket,date,sources = load_index_basket(code,as_of,folder)
+        try:
+            basket,date,sources = load_index_basket(code,as_of,folder)
+        except UnmappedSecurityError as error:
+            if not skip_unmapped or codes is not None: raise
+            item=available[code]
+            records.append({'指数代码':code,'供应商':item['provider'],'清单日期':item['date'],
+                '测算日期':as_of,'文件':item['path'],'未映射证券代码':'；'.join(error.tickers),
+                '未映射原因':str(error),'读取状态':'未测算：整个指数未映射，未生成可用额度'})
+            continue
         basket.attrs['清单日期'] = date
         # 计算清单没有指数全称，展示使用完整代码，不另读收益类型配套文件。
         name = code
         basket.attrs['指数名称'] = name
         output[code] = basket
         records.extend({'指数代码':code,**r} for r in sources)
+    if not output: raise ValueError('没有可读取的指数：请核对未映射证券代码及有效清单')
     return output,pd.DataFrame(records)
 
 
@@ -261,7 +270,7 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     columns = {'证券代码','市场名称','理论可用'}
     if not columns.issubset(raw): raise ValueError('GAMS缺少证券代码、市场名称或理论可用')
     raw['证券代码'] = raw['证券代码'].astype(str).str.strip().str.upper()
-    loaded,sources = baskets(root,as_of,None,refresh_web)
+    loaded,sources = baskets(root,as_of,None,refresh_web,skip_unmapped=True)
     msci=[code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='msci']
     solactive = [code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='solactive']
     ccx = [code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='ccx']
@@ -304,12 +313,17 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     exclusions = pd.DataFrame(columns=exclusion_columns)
     if '剔除原因' in sources:
         exclusions = sources.loc[sources['剔除原因'].notna(),exclusion_columns].copy()
+    unmapped_columns=['指数代码','供应商','清单日期','测算日期','文件','未映射证券代码','未映射原因','读取状态']
+    unmapped=pd.DataFrame(columns=unmapped_columns)
+    if '未映射原因' in sources:
+        unmapped=sources.loc[sources['未映射原因'].notna(),unmapped_columns].copy()
     sources = pd.concat([sources,inventory_sources,pd.DataFrame([{'文件':source.name,'SHA256':sha256(source)}])],ignore_index=True)
     return finish(root,'额度_'+as_of,{'额度汇总':table,'限制标的核对':checks,'成分额度明细':components,
-        '库存成本占用':inventory_costs,'指数成交流水':index_trades,'过期指数剔除':exclusions,
+        '库存成本占用':inventory_costs,'指数成交流水':index_trades,'过期指数剔除':exclusions,'未映射指数':unmapped,
         '汇率':pd.DataFrame(fx_records),'来源文件':sources},'全部指数按成分证券代码及市场匹配GAMS；'
         '人民币占用按股票本币参考价×本币/CNY汇率计算，韩股直接使用KRW/CNY；'
         '最新清单距测算日超过7个自然日的指数自动剔除，明细列于过期指数剔除表。'
+        '未知CCX证券代码仅隔离受影响的整个指数，列于未映射指数表，不输出其可用额度；其他资料校验错误仍停止。'
         '仅使用计算清单的每份股数和本币参考价格；非USD点位展示用本次汇率换算，不读取配套验证或开盘文件。每个指数独立测算完整篮子可新增份数，向下取整；'
         '各指数额度共享GAMS，不能将不同指数上限同时用满。使用最新汇率，Yahoo优先、彭博备用。'
         '每个MSCI指数独立上限15亿元人民币，每个Solactive或CCX指数独立上限30亿元人民币。'

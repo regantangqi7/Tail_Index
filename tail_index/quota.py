@@ -105,7 +105,7 @@ def security_market_group(ticker):
     parts = str(ticker).split()
     if len(parts)!=3 or parts[2]!='Equity': raise ValueError(f'无法识别成分证券市场：{ticker}')
     suffix = parts[1]
-    if re.fullmatch(r'U[A-Z]',suffix): return 'US'
+    if re.fullmatch(r'U[A-Z]',suffix) or suffix=='PQ': return 'US'
     if suffix not in suffixes: raise ValueError(f'{ticker}尚缺市场映射，请补充明确对应关系')
     return suffixes[suffix]
 

@@ -113,6 +113,10 @@ def show(result,root):
     import pandas as pd
     from IPython.display import display,Markdown,FileLink
     display(Markdown('**处理完成。** '+result.message))
+    unmapped=result.tables.get('未映射指数')
+    if unmapped is not None and not unmapped.empty:
+        display(Markdown('**以下指数未完成额度测算。** 成分代码尚未映射，整个指数未生成可用额度；请核对后补充明确映射。其他指数的结果可查看额度汇总。'))
+        display(unmapped.style.format(na_rep='—',escape='html'))
     reconciliation=result.tables.get('双回报核对')
     if reconciliation is not None and '匹配依据' in reconciliation:
         variance=reconciliation.loc[reconciliation['匹配依据'].str.contains('对冲份数差异',na=False)]

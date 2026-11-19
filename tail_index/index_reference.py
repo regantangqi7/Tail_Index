@@ -11,6 +11,18 @@ import pandas as pd
 from tail_index.indexdata import latest_file, discover_indices
 from tail_index.website import open_snapshot
 
+
+# 单证券显式例外；不能从未核实的新后缀推断交易所。
+# LKNCY OTC: https://investor.luckincoffee.com/investor-faqs
+# Bloomberg LKNCY US: https://hk-official.cmbi.info/upload/1c585882-88bb-4079-ab80-c7268f3542ea.pdf
+CCX_SECURITY_OVERRIDES = {'LKNCY.OO':'LKNCY US Equity'}
+
+
+class UnmappedSecurityError(ValueError):
+    def __init__(self,index_code,tickers):
+        self.tickers=list(tickers)
+        super().__init__(f'{index_code}清单存在尚未映射的CCX证券代码：{self.tickers}')
+
 def positive_decimal(value, label):
     try:
         number = Decimal(str(value))
@@ -209,10 +221,11 @@ def load_index_basket(index_code, as_of, website_dir):
         tickers = original['证券代码'].astype('string').str.strip().str.upper()
         # RIC .O为纳斯达克，.N为纽交所；不能把所有CCX成分都改成UW。
         parsed = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*)\.(O|N)$', expand=True)
-        if parsed.isna().any(axis=1).any():
-            unsupported = tickers.loc[parsed.isna().any(axis=1)].tolist()
-            raise ValueError(f'{index_code}清单存在尚未映射的CCX证券代码：{unsupported}')
-        original['证券代码'] = parsed[0] + parsed[1].map({'O':' UW Equity','N':' UN Equity'})
+        mapped = parsed[0] + parsed[1].map({'O':' UW Equity','N':' UN Equity'})
+        mapped = mapped.fillna(tickers.map(CCX_SECURITY_OVERRIDES))
+        if mapped.isna().any():
+            raise UnmappedSecurityError(index_code,tickers.loc[mapped.isna()].tolist())
+        original['证券代码'] = mapped
     basket,exits=active_basket(original,index_code)
     currencies=[]
     for _,row in basket.iterrows():

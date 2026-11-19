@@ -25,7 +25,7 @@ def read_template_markets(template_path):
 
 def resolve_order_identity(ticker, quote, allowed_markets=None):
     """先核实MIC与简称；纳斯达克UW/UQ板块代码兼容，跨交易所仍须一致。"""
-    match = re.fullmatch(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|KP) Equity',str(ticker))
+    match = re.fullmatch(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|PQ|KP) Equity',str(ticker))
     if not match:
         raise ValueError(f'尚未支持或需核对导入代码格式：{ticker}')
     mic = quote.get('ID_MIC_PRIM_EXCH')
@@ -40,6 +40,11 @@ def resolve_order_identity(ticker, quote, allowed_markets=None):
         'XNYS':({'UN'},'纽交所'),
         # 原模板辅助页明确将P归为“纽交所”；这里保留其NYSE Arca口径。
         'ARCX':({'UP'},'纽交所'),
+        # 用户确认：交易系统将粉单/美国OTC导入市场归为“纳斯达克”。
+        # 仍保留并核对真实MIC和简称，不将证券身份改成UW。
+        'PINX':({'PQ','UV'},'纳斯达克'),
+        'OTCM':({'PQ','UV'},'纳斯达克'),
+        'OOTC':({'UV'},'纳斯达克'),
         'XKRX':({'KP'},'韩国交易所'),
     }
     if mic not in rules:
