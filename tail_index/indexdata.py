@@ -35,7 +35,7 @@ def cache_path(folder, remote):
     return local
 
 
-def website_password():
+def website_password(*,prompt=True):
     """先读运行环境，再读Windows用户环境；旧Jupyter进程也能取得新设置。"""
     password = os.getenv('INDEXDATA_PASSWORD')
     if not password and os.name == 'nt':
@@ -45,14 +45,14 @@ def website_password():
                 password = winreg.QueryValueEx(key, 'INDEXDATA_PASSWORD')[0]
         except FileNotFoundError:
             pass
-    return password or getpass('指数网站访问密码：')
+    return password or (getpass('指数网站访问密码：') if prompt else None)
 
 
-def login_website(site=SITE):
+def login_website(site=SITE,*,password=None):
     """登录后复用同一会话；不保存密码或登录凭证到业务文件。"""
     session = urllib.request.build_opener(
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    body = urllib.parse.urlencode({'password': website_password()}).encode()
+    body = urllib.parse.urlencode({'password': website_password() if password is None else password}).encode()
     response = session.open(site + '/login', body, timeout=30)
     response.read()
     if '/login' in response.url:

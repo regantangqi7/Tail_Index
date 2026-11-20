@@ -37,7 +37,7 @@ def validate_closes(frame,codes,as_of):
 
 
 def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_indices='',manual_stocks='',
-                   quote_source='tencent',host='localhost',port=8194):
+                   quote_source='tencent',host='localhost',port=8194,allow_missing_indices=False,supplier_indices=None):
     require_completed_session(as_of)
     daykey = day(as_of)
     date = pd.Timestamp(daykey).strftime('%Y-%m-%d')
@@ -46,17 +46,31 @@ def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_ind
     if path.exists() and not refresh:
         cache = json.loads(path.read_text(encoding='utf-8'))
         if cache.get('估值日')!=date: raise ValueError('行情缓存估值日不符，请明确刷新')
-    idx = pd.DataFrame(cache['指数'],columns=['指数代码','参考点位','价格日期','来源','链接'])
+    idx_columns=['指数代码','参考点位','价格日期','来源','链接','来源文件','文件日期']
+    idx = pd.DataFrame(cache['指数'],columns=idx_columns)
+    if not manual_indices:
+        local = Path(root)/'输入/指数收盘点位'/f'指数收盘点位_{daykey}.csv'
+        if local.is_file(): manual_indices=local
     stk_columns=['证券代码','证券名称','当前价格','价格日期','来源','链接','行情代码']
     stk = pd.DataFrame(cache['股票'],columns=stk_columns)
     if manual_indices:
-        manual = pd.read_csv(manual_indices,dtype={'指数代码':str},encoding='utf-8-sig')
+        manual = pd.read_csv(manual_indices,dtype={'指数代码':str,'文件日期':str},encoding='utf-8-sig')
         needed = {'指数代码','收盘点位','价格日期','来源'}
         if not needed.issubset(manual): raise ValueError('指数收盘价CSV需要指数代码、收盘点位、价格日期、来源')
         manual = manual.rename(columns={'收盘点位':'参考点位'})
         manual['链接'] = manual['指数代码']+' Index'
         validate_closes(manual.rename(columns={'指数代码':'代码','参考点位':'价格'}),list(manual['指数代码']),daykey)
-        idx = pd.concat([idx.loc[~idx['指数代码'].isin(manual['指数代码'])],manual],ignore_index=True)
+        idx = pd.concat([idx.loc[~idx['指数代码'].isin(manual['指数代码'])],manual.reindex(columns=idx_columns)],ignore_index=True)
+    index_notes = {}
+    supplier_points = {}
+    if quote_source=='tencent' and supplier_indices:
+        requested = {c:supplier_indices[c] for c in index_codes if c in supplier_indices and c not in set(idx['指数代码'])}
+        if requested:
+            from .index_closes import fetch_index_closes
+            supplier_points,index_notes = fetch_index_closes(daykey,requested)
+            if supplier_points:
+                rows = [{'指数代码':c,'价格日期':date,'链接':c+' Index',**quote} for c,quote in supplier_points.items()]
+                idx = pd.concat([idx,pd.DataFrame(rows,columns=idx_columns)],ignore_index=True)
     if manual_stocks:
         manual = pd.read_csv(manual_stocks,dtype={'证券代码':str},encoding='utf-8-sig')
         required = {'证券代码','收盘价USD','价格日期','来源'}
@@ -75,9 +89,10 @@ def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_ind
         if quote_source=='tencent':
             from .tencent import stock_closes
             missing_indices=sorted(set(index_codes)&missing)
-            if missing_indices:
+            if missing_indices and not allow_missing_indices:
                 raise ValueError(f'{date}缺少定制指数收盘点位：{missing_indices}。请通过INDEX_CLOSE_FILE提供同日供应商收盘点位CSV。')
-            fetched,notes = stock_closes([links[c] for c in sorted(missing)],daykey)
+            missing -= set(missing_indices)
+            fetched,notes = stock_closes([links[c] for c in sorted(missing)],daykey) if missing else ({},[])
         elif quote_source=='bloomberg':
             from .bloomberg_data import historical_prices
             fetched,notes = historical_prices([links[c] for c in sorted(missing)],daykey,host,port)
@@ -93,14 +108,16 @@ def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_ind
             else:
                 stk.loc[len(stk)] = {'证券代码':code,'证券名称':q.get('证券名称',code),'当前价格':q['PX_LAST'],
                                      '行情代码':q.get('行情代码'),**common}
-    iq = validate_closes(idx.rename(columns={'指数代码':'代码','参考点位':'价格'}),list(index_codes),daykey)
+    available_indices=[code for code in index_codes if not allow_missing_indices or code in set(idx['指数代码'])]
+    iq = validate_closes(idx.rename(columns={'指数代码':'代码','参考点位':'价格'}),available_indices,daykey)
     sq = validate_closes(stk.rename(columns={'证券代码':'代码','当前价格':'价格'}),list(stock_links),daykey)
     for _,row in pd.concat([iq,sq]).iterrows():
         if row['链接'] != links[row['代码']]: raise ValueError(f'{row["代码"]}缓存行情链接与本次估值证券不同，请刷新行情')
-    if missing or refresh or manual_indices or manual_stocks:
+    if missing or refresh or manual_indices or manual_stocks or supplier_points:
         atomic_json(path,{'估值日':date,'获取时间':datetime.now(ZoneInfo('Asia/Taipei')).isoformat(),
                           '收盘时间校验':'已过指定日纽约时间16:15；只接受指定日收盘价',
                           '指数':idx.to_dict('records'),'股票':stk.to_dict('records'),
                           '说明':['指定日USD收盘价；库存不依赖该缓存']})
+    iq.attrs['未取到点位原因'] = index_notes
     return (iq.rename(columns={'代码':'指数代码','价格':'参考点位'}),
             sq.rename(columns={'代码':'证券代码','价格':'当前价格'}))

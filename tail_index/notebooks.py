@@ -106,6 +106,10 @@ def show(result,root):
     import pandas as pd
     from IPython.display import display,Markdown,FileLink
     display(Markdown('**处理完成。** '+result.message))
+    missing_indices=result.tables.get('缺失指数收盘')
+    if missing_indices is not None and not missing_indices.empty:
+        display(Markdown('**部分指数缺少官方收盘点位。** 指数估值及相关盈亏留空。正股估值、已实现盈亏及持仓数量照常显示。'))
+        display(missing_indices.style.format(na_rep='—',escape='html'))
     unmapped=result.tables.get('未映射指数')
     if unmapped is not None and not unmapped.empty:
         display(Markdown('**以下指数未完成额度测算。** 成分代码尚未映射，整个指数未生成可用额度；请核对后补充明确映射。其他指数的结果可查看额度汇总。'))

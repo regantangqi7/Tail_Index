@@ -60,7 +60,7 @@ def fifo_index_principal(frame):
             pd.DataFrame(closed,columns=close_fields))
 
 
-def moving_average_pnl(frame,keys,quantity,prices):
+def moving_average_pnl(frame,keys,quantity,prices,*,allow_missing_marks=False):
     """原回报金额计成本，按日期及原文件行序移动加权；支持跨零反向持仓。"""
     output=[]
     order=[c for c in ('日期','源行') if c in frame]
@@ -85,10 +85,14 @@ def moving_average_pnl(frame,keys,quantity,prices):
                 cost-=closing*average*old_sign;qty+=delta
                 if remaining: cost=qty*price
                 if not qty: cost=Decimal(0);realized=cash
-        mark=Decimal(str(prices[key[-1]])) if qty else Decimal(0)
-        total=cash+qty*mark
+        if qty and allow_missing_marks and key[-1] not in prices:
+            total=unrealized=None
+        else:
+            mark=Decimal(str(prices[key[-1]])) if qty else Decimal(0)
+            total=cash+qty*mark
+            unrealized=total-realized
         output.append({**dict(zip(keys,key)),'剩余成本USD':cost,'已实现盈亏USD':realized,
-                       '未实现盈亏USD':total-realized,'累计盈亏USD':total})
+                       '未实现盈亏USD':unrealized,'累计盈亏USD':total})
     return pd.DataFrame(output)
 
 

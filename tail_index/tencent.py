@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 import pandas as pd
 
 QUOTE_URL = 'https://qt.gtimg.cn/q='
-DAY_URL = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?'
+DAY_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?'
 QUOTE_ROWS = re.compile(r'v_([A-Za-z0-9._-]+)="([^"]*)"')
 US_TICKER = re.compile(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|PQ) Equity')
 # 腾讯返回的市场代码，按市场核对清单，保留供应商真实代码用于审计。

@@ -35,9 +35,12 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
     clients[['股票市值USD','绝对偏差USD']] = clients[['股票市值USD','绝对偏差USD']].fillna(0.)
     clients['收盘点位USD'] = pd.to_numeric(clients['指数代码'].map(index_quotes.set_index('指数代码')['参考点位']),errors='coerce')
     needed = clients['指数份数'].ne(0)
-    if (needed&(~np.isfinite(clients['收盘点位USD'])|clients['收盘点位USD'].le(0))).any(): raise ValueError('非零指数持仓缺少当日收盘点位')
+    marks=clients['收盘点位USD'].dropna()
+    if (~np.isfinite(marks)|marks.le(0)).any(): raise ValueError('指数收盘点位必须为有效正数')
+    missing_codes=set(clients.loc[needed&clients['收盘点位USD'].isna(),'指数代码'])
     clients['指数市值USD'] = (clients['指数份数']*clients['收盘点位USD']).where(needed,0.)
     total = clients.groupby(['指数名称','指数代码'],sort=False,as_index=False)[['指数份数','股票市值USD','指数市值USD','绝对偏差USD',*principal_fields]].sum()
+    total.loc[total['指数代码'].isin(missing_codes),'指数市值USD']=np.nan
     total['收盘点位USD'] = total['指数代码'].map(index_quotes.set_index('指数代码')['参考点位'])
     for table in (clients,total):
         table.insert(0,'估值日',pd.Timestamp(str(as_of)))
@@ -47,7 +50,7 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
         table['绝对对冲误差（USD）'] = table.pop('绝对偏差USD')
         table['绝对对冲误差（bps）'] = table['绝对对冲误差（USD）']/denominator*10000
     ip=moving_average_pnl(reports.index_trades,['客户名称','指数代码'],'交易份数',
-                         index_quotes.set_index('指数代码')['参考点位'].to_dict())
+                         index_quotes.dropna(subset=['参考点位']).set_index('指数代码')['参考点位'].to_dict(),allow_missing_marks=True)
     sp=moving_average_pnl(reports.stock_trades,keys,'交易数量',prices.to_dict())
     fields=['剩余成本USD','已实现盈亏USD','未实现盈亏USD','累计盈亏USD']
     detail=detail.merge(sp.rename(columns={f:'正股'+f for f in fields}),on=keys,how='left')
@@ -62,6 +65,8 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
     clients['持仓状态']=clients.apply(lambda r:'已平仓' if r['指数份数']==0 and
         (r['客户名称'],r['指数代码']) not in nonzero else '持仓中',axis=1)
     totals=clients.groupby(['指数名称','指数代码'],sort=False,as_index=False)[pnl_fields].sum()
+    mark_dependent=[f'{leg}{field}' for leg in ('指数','业务') for field in ('未实现盈亏USD','累计盈亏USD')]
+    totals.loc[totals['指数代码'].isin(missing_codes),mark_dependent]=np.nan
     total=total.merge(totals,on=['指数名称','指数代码'],how='left')
     states=clients.groupby('指数代码')['持仓状态'].agg(lambda s:'已平仓' if s.eq('已平仓').all() else '持仓中')
     total['持仓状态']=total['指数代码'].map(states)
@@ -90,11 +95,11 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
         result['建议调整汇总']=summary
         current_checks(result,summary,raw_target)
         overlay=adjustment_pnl(adjustments,prices.to_dict())
-        base=sum((Decimal(str(v)) for v in clients['业务累计盈亏USD']),Decimal(0))
+        base=None if missing_codes else sum((Decimal(str(v)) for v in clients['业务累计盈亏USD']),Decimal(0))
         extra=overlay['累计盈亏USD'].sum()
         overview=pd.DataFrame([{'估值日':pd.Timestamp(str(as_of)),
             '客户已归属业务累计盈亏USD':base,'未分配调整累计盈亏USD':extra,
-            '调整后业务累计盈亏USD':base+extra,
+            '调整后业务累计盈亏USD':base+extra if base is not None else None,
             '归属口径':'独立调整未分配客户/指数；子账盈亏单列，不重写客户指数结算价'}])
         adjusted=holdings['汇总股票持仓'][['证券代码','证券数量']].copy()
         theory=expected.groupby('证券代码',as_index=False)['理论证券数量'].sum()

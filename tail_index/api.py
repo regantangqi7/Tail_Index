@@ -162,10 +162,18 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
         stock_links.setdefault(symbol,symbol+' US Equity')
     manual = resolve(root,index_close_file,index_close_file) if index_close_file else ''
     manual_stocks = resolve(root,stock_close_file,stock_close_file) if stock_close_file else ''
+    suppliers={code:basket.attrs.get('校验口径',{}).get('供应商') for code,basket in loaded.items()}
     iq,sq = closing_prices(root,as_of,codes,stock_links,refresh=refresh_quotes,manual_indices=manual,
-                          manual_stocks=manual_stocks,quote_source=quote_source,host=bbg_host,port=bbg_port)
+                          manual_stocks=manual_stocks,quote_source=quote_source,host=bbg_host,port=bbg_port,
+                          allow_missing_indices=True,supplier_indices=suppliers)
     components = pd.DataFrame(components,columns=['指数代码','证券代码','证券名称','每份指数股数','清单日期'])
     tables = value_and_track(data,components,iq,sq,as_of)
+    missing_indices=sorted(set(codes)-set(iq['指数代码']))
+    unavailable=iq.attrs.get('未取到点位原因',{})
+    tables['缺失指数收盘']=pd.DataFrame([{'指数代码':code,'估值日':as_of,
+        '缺失原因':unavailable.get(code,'缺少同日供应商收盘点位'),
+        '说明':'指数估值及相关业务盈亏留空，可通过INDEX_CLOSE_FILE补齐。'} for code in missing_indices],
+        columns=['指数代码','估值日','缺失原因','说明'])
     if data.raw_checks is not None and not data.raw_checks.empty:
         tables['原始明细核对']=data.raw_checks.copy()
     tables['收盘行情'] = pd.concat([iq.rename(columns={'指数代码':'代码','参考点位':'收盘价格USD'}).assign(类型='指数'),

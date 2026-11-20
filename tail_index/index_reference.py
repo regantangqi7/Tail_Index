@@ -101,7 +101,9 @@ def _unique_value(frame, column, label):
 def normalize_msci_columns(frame):
     """仅兼容已核实的字段别名和空白；同名字段冲突必须停止。"""
     canonical='Effective Closing Number of Shares'
-    aliases={canonical.casefold():canonical,'effective end day nb of shares':canonical}
+    aliases={canonical.casefold():canonical,'effective end day nb of shares':canonical,
+             'index in usd [grs]':'Index in USD [gross]',
+             'index divisor usd [grs]':'Index Divisor USD [gross]'}
     result=pd.DataFrame(index=frame.index)
     origins={}
     for i,column in enumerate(frame.columns):
@@ -131,7 +133,7 @@ def msci_reference_basis(index_code, metadata, official):
     if not required.issubset(metadata.columns):
         raise ValueError('MSCI收益类型材料缺少指数代码或Index Return Type字段。')
     rows = metadata.loc[metadata['Index Bloomberg Ticker'].astype(str).str.strip().str.upper().eq(index_code)].copy()
-    rows['Index Return Type'] = rows['Index Return Type'].astype('string').str.strip().str.lower()
+    rows['Index Return Type'] = rows['Index Return Type'].astype('string').str.strip().str.lower().replace({'grs':'gross'})
     return_type = _unique_value(rows, 'Index Return Type', f'{index_code}收益类型')
     if return_type not in {'std', 'net', 'gross'}:
         raise ValueError(f'{index_code}收益类型不支持：{return_type}')
