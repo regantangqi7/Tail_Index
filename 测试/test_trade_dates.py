@@ -20,6 +20,14 @@ class TradeDateTests(unittest.TestCase):
             self.assertEqual(d['交易日'],expected)
             self.assertIn(nyclock,d['末次成交时间_市场'])
 
+    def test_pink_sheet_market_alias_resolves_to_us_zone(self):
+        from tail_index.reports import execution_dates
+        row={'交易市场':'粉单市场','首次成交日期':'20261119','末次成交日期':'20261119',
+             '首次成交时间':'150000','末次成交时间':'160000'}
+        d=execution_dates(row,'20261119','测试')
+        self.assertEqual(d['交易日'],'20261119')
+        self.assertEqual(d['市场时区'],'America/New_York')
+
     def test_cross_session_aggregates_and_wrong_business_day_stop(self):
         from tail_index.reports import execution_dates
         row={'交易市场':'纳斯达克','首次成交日期':'20261103','首次成交时间':'234000',

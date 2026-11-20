@@ -94,7 +94,7 @@ def remaining_index_costs(trades, usd_cny):
     return result[columns]
 
 
-GAMS_MARKETS = {**dict.fromkeys(['纳斯达克','纽交所','美国证券交易所','巴兹全球市场','Pink粉单市场'],'US'),
+GAMS_MARKETS = {**dict.fromkeys(['纳斯达克','纽交所','美国证券交易所','巴兹全球市场','Pink粉单市场','粉单市场'],'US'),
               '韩国交易所':'KR','港交所':'HK','东交所':'JP','多伦多交易所':'CA',
               '澳大利亚交易所':'AU','新交所':'SG','巴黎交易所':'FR','伦交所':'GB','德意志交易所':'DE'}
 
