@@ -37,7 +37,7 @@ def validate_quote_dates(quotes, required_tickers, as_of, max_age_days=7):
     day = datetime.strptime(as_of,'%Y%m%d').date()
     for ticker in required_tickers:
         if ticker not in quotes.index:
-            raise ValueError(f'缺少彭博行情：{ticker}')
+            raise ValueError(f'缺少成分行情：{ticker}')
         last_date = pd.to_datetime(quotes.loc[ticker,'LAST_UPDATE_DT'],errors='coerce')
         if pd.isna(last_date):
             raise ValueError(f'{ticker}缺少价格更新日期。')

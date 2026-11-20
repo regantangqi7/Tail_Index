@@ -36,49 +36,42 @@ ADJUSTMENT_PRICE_TYPE = "MOC"    # MOC / 市价
 '''AS_OF = "20261026"             # 收盘估值日；只接受该日价格
 REPORT_DIR = "输入/成交回报"
 INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、价格日期、来源
+STOCK_CLOSE_FILE = ""           # 可选CSV：证券代码、收盘价USD、价格日期、来源
 REFRESH_WEB = False             # False优先使用该日网站资料缓存；缺少则自动下载
-REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；缺少则向彭博补取
-BBG_HOST = "localhost"
-BBG_PORT = 8194
+REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；缺少美股价格则向腾讯补取
 OUTPUT_DIR = "输出"
 ''',
-     'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+     'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, stock_close_file=STOCK_CLOSE_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, output_dir=OUTPUT_DIR)'),
     ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，再生成原生委托模板。',
 '''AS_OF = "20261026"             # 清单选择日；请改为本次业务所需日期
 INDEX_CODE = ""                # 必填，例如 NU119053
 INPUT_TYPE = "金额"            # 金额 / 份数（整数）
 VALUE = None                   # 必填：正的金额或整数份数；金额换算份数向下取整
-CURRENCY = "USD"               # USD / CNY / KRW；韩股可用KRW或CNY金额
+CURRENCY = "USD"               # USD / CNY
 SIDE = "买入"                  # 买入 / 卖出
 PRICE_TYPE = "MOC"             # MOC / 市价
 SHORT_SELL = "否"              # 是 / 否；买入不可设为是
 INDEX_NAME = ""                # 可选显示名称，留空读取官方名称
 REFRESH_WEB = False
-BBG_HOST = "localhost"
-BBG_PORT = 8194
 OUTPUT_DIR = "输出"
 ''',
-     'api.orders(ROOT, AS_OF, INDEX_CODE, INPUT_TYPE, VALUE, currency=CURRENCY, side=SIDE, price_type=PRICE_TYPE, short_sell=SHORT_SELL, index_name=INDEX_NAME, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+     'api.orders(ROOT, AS_OF, INDEX_CODE, INPUT_TYPE, VALUE, currency=CURRENCY, side=SIDE, price_type=PRICE_TYPE, short_sell=SHORT_SELL, index_name=INDEX_NAME, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
     ('04_额度测算', '逐股匹配GAMS。每个MSCI指数独立上限15亿元，Solactive或CCX独立上限30亿元，读取隔夜回报按FIFO扣减未平仓原始本金。',
 '''AS_OF = None                   # 自动使用台北当天；历史日可填YYYYMMDD
 GAMS_FILE = ""                 # 留空读取 输入/GAMS/GAMS风控额度_日期.xlsx
 REPORT_DIR = "输入/成交回报"      # 累计全部历史隔夜回报；不要求股票回报
 MISSING_POLICY = "zero"        # zero：缺失额度按0；block：该指数结果留空
 REFRESH_WEB = False
-BBG_HOST = "localhost"         # Yahoo不可用时的彭博备用连接
-BBG_PORT = 8194
 OUTPUT_DIR = "输出"
 ''',
-     'api.quota(ROOT, AS_OF, gams_file=GAMS_FILE, report_dir=REPORT_DIR, missing_policy=MISSING_POLICY, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+     'api.quota(ROOT, AS_OF, gams_file=GAMS_FILE, report_dir=REPORT_DIR, missing_policy=MISSING_POLICY, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
     ('05_参考点位', '按最新成分股行情合成当前参考点位；历史收盘估值使用持仓跟踪。',
 '''AS_OF = "20261026"             # 清单选择日；不代表历史行情日
 INDEX_CODE = ""                # 必填，例如 NU119053
 REFRESH_WEB = False
-BBG_HOST = "localhost"
-BBG_PORT = 8194
 OUTPUT_DIR = "输出"
 ''',
-     'api.reference(ROOT, AS_OF, INDEX_CODE, refresh_web=REFRESH_WEB, bbg_host=BBG_HOST, bbg_port=BBG_PORT, output_dir=OUTPUT_DIR)'),
+     'api.reference(ROOT, AS_OF, INDEX_CODE, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
     ('06_成交反算', '支持境外现货委托明细，无需客户名称；按指数/备注/方向反算分笔及汇总点位，兼容旧股票回报。',
 '''REPORT_FILE = "输入/成交回报/境外现货委托明细20261102.xlsx"  # 唯一必填：日期从文件名读取
 REPORT_CURRENCY = "USD"         # 回报成交金额币种：USD / KRW / CNY

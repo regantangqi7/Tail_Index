@@ -1,4 +1,4 @@
-"""USD/CNY与KRW/CNY：Yahoo优先，彭博备用，保留币对、实际时间和来源。"""
+"""USD/CNY使用腾讯财经，Yahoo备用。保留旧的KRW/CNY接口供历史调用。"""
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -18,7 +18,7 @@ def _new_session():
     if not path.exists() or path.read_bytes() != content:
         path.write_bytes(content)
     if not str(path).isascii():
-        raise RuntimeError('Yahoo证书路径包含非ASCII字符，请将TEMP设为英文路径；本次将尝试彭博备用')
+        raise RuntimeError('Yahoo证书路径包含非ASCII字符，请将TEMP设为英文路径')
     return Session(impersonate='chrome',verify=str(path))
 
 
@@ -115,6 +115,10 @@ def _latest_cny(base,yahoo,bloomberg,cache_dir=None,*,now=None,bbg_host='localho
             raise RuntimeError(f'yfinance {base}/CNY不可用：{yahoo_error}；彭博备用也不可用：{bbg_error}。未使用旧缓存。') from bbg_error
         result.update(preferred_provider='yfinance',fallback_used=True,
                       fallback_reason=f'{type(yahoo_error).__name__}: {yahoo_error}')
+    return _save_quote(result,cache_dir,base)
+
+
+def _save_quote(result,cache_dir,base):
     if cache_dir is not None:
         clock = pd.Timestamp(result['fetched_at'])
         folder = Path(cache_dir).resolve()
@@ -127,9 +131,18 @@ def _latest_cny(base,yahoo,bloomberg,cache_dir=None,*,now=None,bbg_host='localho
 
 
 def latest_usd_cny(cache_dir=None, *, now=None, bbg_host='localhost',bbg_port=8194):
-    """1 USD对应CNY；Yahoo优先，彭博备用，不使用旧缓存。"""
-    return _latest_cny('USD',_yfinance_usd_cny,_bloomberg_usd_cny,cache_dir,
-                       now=now,bbg_host=bbg_host,bbg_port=bbg_port)
+    """1 USD对应CNY；腾讯优先，Yahoo备用。旧连接参数保留兼容。"""
+    from .tencent import usd_cny
+    try:
+        result = usd_cny(now=now)
+        result.update(preferred_provider='腾讯财经',fallback_used=False,fallback_reason='')
+    except (OSError,ValueError) as tencent_error:
+        try:
+            result = _yfinance_usd_cny(now=now)
+        except Exception as yahoo_error:
+            raise RuntimeError(f'腾讯USD/CNY不可用：{tencent_error}。Yahoo备用不可用：{yahoo_error}。') from yahoo_error
+        result.update(preferred_provider='腾讯财经',fallback_used=True,fallback_reason=str(tencent_error))
+    return _save_quote(result,cache_dir,'USD')
 
 
 def latest_krw_cny(cache_dir=None, *, now=None, bbg_host='localhost',bbg_port=8194):

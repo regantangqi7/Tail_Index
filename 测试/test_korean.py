@@ -75,39 +75,14 @@ class KoreanTests(unittest.TestCase):
         self.assertTrue(result['fallback_used'])
         self.assertIn('Yahoo unavailable',result['fallback_reason'])
 
-    def test_korean_order_export_and_krw_fill_inverse_round_trip(self):
-        import json
-        from openpyxl import Workbook,load_workbook
+    def test_krw_index_stops_before_requesting_quotes_in_current_usd_workflow(self):
         from tail_index import api
         root=Path(__file__).resolve().parents[1]
-        def quotes(tickers,*args,**kwargs):
-            rows=[{'PX_LAST':10000,'CRNCY':'KRW' if t.endswith('Equity') else 'USD',
-                'LAST_UPDATE_DT':pd.Timestamp.now().strftime('%Y-%m-%d'),
-                'ID_MIC_PRIM_EXCH':'XKRX','EQY_PRIM_EXCH_SHRT':'KP','NAME':t} for t in tickers]
-            return pd.DataFrame(rows,index=tickers),[],pd.Timestamp.now()
-        with tempfile.TemporaryDirectory() as folder,\
-             patch('tail_index.index_reference.bloomberg_snapshot',side_effect=quotes),\
-             patch('tail_index.fx.latest_usd_cny',return_value={'rate':7.2,'provider':'test'}),\
-             patch('tail_index.fx.latest_krw_cny',return_value={'rate':.005,'provider':'test'}):
-            result=api.orders(root,'20261029','NU116739','金额',10000000,currency='KRW',output_dir=folder)
-            book=load_workbook(result.files[0]);sheet=book['委托信息']
-            self.assertEqual(sheet['B2'].value,'韩国交易所')
-            self.assertIsInstance(sheet['A2'].value,str)
-            self.assertEqual(len(sheet['A2'].value),6)
-            book.close()
-            record=json.loads(result.files[1].read_text(encoding='utf-8'))
-            self.assertIn('KRW/CNY',record['汇率'])
-            book=Workbook();book.active.append(['业务日期','证券代码','委托方向','成交数量','成交金额','备注','客户名称'])
-            for r in record['成分明细']:
-                qty=max(1,int(r['委托数量'])//2)
-                book.active.append(['20261029',r['证券代码'],'买入',qty,qty*10000,'NU116739','测试'])
-            report=Path(folder)/'定制指数成交回报_20261029.xlsx';book.save(report);book.close()
-            inverse=api.inverse(root,str(report),str(result.files[1]),'NU116739','测试',
-                                report_currency='KRW',output_dir=folder)
-            s=inverse.tables['反算结果'].iloc[0]
-            self.assertGreater(s['成交份数'],0)
-            self.assertAlmostEqual(float(s['成交点位_KRW'])*.005/7.2,float(s['成交点位_USD']))
-            self.assertEqual(inverse.tables['回报换算'].iloc[0]['回报金额币种'],'KRW')
+        with patch('tail_index.tencent.equity_snapshot') as quotes:
+            for operation,args in [(api.reference,()),(api.orders,('份数',1))]:
+                with self.subTest(operation=operation.__name__),self.assertRaisesRegex(ValueError,'非美元'):
+                    operation(root,'20261029','NU116739',*args)
+            quotes.assert_not_called()
 
 
 if __name__=='__main__':unittest.main()

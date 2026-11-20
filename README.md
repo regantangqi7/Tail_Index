@@ -11,7 +11,7 @@ GitHub仓库只同步代码、Notebook和使用说明。`输入/`、`输出/`、
 1. 在VS Code选择“克隆存储库”，填写本私有仓库地址；登录有访问权限的GitHub账号。建议克隆到独立的本机目录，例如 `C:\Work\Tail_Index`。
 2. 安装Python 3.13（64位）和VS Code的Python、Jupyter扩展，运行 `安装环境.cmd`。每台电脑分别安装环境，不复制 `.venv`。
 3. 将完整历史回报、当天GAMS、客户映射JSON及境外委托导入模板复制到新电脑的 `输入/`。这些文件可另用OneDrive或受控拷贝同步；仅克隆代码不能生成真实库存。网站资料可自动下载；完整离线业务回归还需本机的历史输入及缓存。
-4. 分别设置网站访问环境变量 `INDEXDATA_PASSWORD`；需要彭博行情的电脑还需登录本机彭博终端并连接API。VS Code或GitHub账号不会替你传递这些凭据和行情权限。
+4. 分别设置网站访问环境变量 `INDEXDATA_PASSWORD`；日常美元行情及USD/CNY使用腾讯财经公开接口，USD/CNY另有Yahoo备用。股票与指数收盘资料的输入方法见使用说明。
 5. 打开 `Tail_Index.code-workspace`，Notebook选择本机 `Tail_Index (.venv)` 内核。
 
 ## 日常更新顺序

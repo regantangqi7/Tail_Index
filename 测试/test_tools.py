@@ -27,7 +27,7 @@ class ToolTests(unittest.TestCase):
             clock.now.return_value.strftime.return_value='20261103'
             clock.now.return_value.isoformat.return_value='2026-11-03T09:00:00+08:00'
             result=quota(ROOT,None,output_dir=folder)
-            self.assertEqual(len(result.tables['额度汇总']),11)
+            self.assertEqual(len(result.tables['额度汇总']),10)
             self.assertEqual(result.files[0].name,'额度_20261103.xlsx')
 
     def test_quota_rejects_mismatched_gams_date_before_reading(self):
@@ -42,40 +42,16 @@ class ToolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'每份股数错误'):
                 quota(ROOT,'20261029',output_dir=folder)
 
-    def test_quota_korean_index_uses_usd_prices_and_gams_missing_policy(self):
+    def test_quota_excludes_krw_baskets_and_does_not_request_krw_fx(self):
         from tail_index.api import quota
         with tempfile.TemporaryDirectory() as folder,patch('tail_index.fx.latest_usd_cny',return_value={
-            'rate':7.2,'provider':'yfinance','quote_date':'2026-10-29'}),patch('tail_index.fx.latest_krw_cny',return_value={
-            'rate':.005,'provider':'yfinance','base':'KRW','quote':'CNY','quote_date':'2026-10-29'}):
+            'rate':7.2,'provider':'腾讯财经','quote_date':'2026-10-29'}),patch('tail_index.fx.latest_krw_cny') as krw:
             result = quota(ROOT,'20261029',output_dir=folder)
-        self.assertEqual(len(result.tables['额度汇总']),9)
-        row=result.tables['额度汇总'].set_index('指数代码').loc['NU116739']
-        self.assertEqual(row['最大可做份数'],0)
-        detail=result.tables['成分额度明细']
-        kr=detail.loc[detail['指数代码'].eq('NU116739')]
-        self.assertEqual(len(kr),8)
-        self.assertEqual(kr['理论可用'].notna().sum(),2)
-        self.assertAlmostEqual(kr['每份参考价值USD'].sum(),kr['每份参考价值CNY'].sum()/7.2,places=6)
-        self.assertTrue(kr['换算汇率_USD每原币'].eq(.005/7.2).all())
-        self.assertNotIn('未覆盖指数',result.tables)
-
-    def test_all_korean_stocks_in_gams_give_positive_capacity(self):
-        from tail_index.api import quota
-        from tail_index.index_reference import load_index_basket
-        basket,_,_=load_index_basket('NU116739','20261029',ROOT/'缓存/网站')
-        raw=pd.read_excel(ROOT/'输入/GAMS/GAMS风控额度_20261029.xlsx',dtype=object)
-        symbols=basket['证券代码'].str.split().str[0]
-        additional=pd.DataFrame({'证券代码':list(symbols),'市场名称':['韩国交易所']*len(symbols),
-                                 '理论可用':[50000000]*len(symbols)})
-        raw=raw.loc[~raw['市场名称'].eq('韩国交易所')]
-        raw=pd.concat([raw,additional],ignore_index=True)
-        with tempfile.TemporaryDirectory() as folder,patch('tail_index.fx.latest_usd_cny',return_value={
-            'rate':7.2,'provider':'yfinance','quote_date':'2026-10-29'}),patch('tail_index.fx.latest_krw_cny',return_value={
-            'rate':.005,'provider':'yfinance','base':'KRW','quote':'CNY','quote_date':'2026-10-29'}):
-            path=Path(folder)/'GAMS.xlsx';raw.to_excel(path,index=False)
-            result=quota(ROOT,'20261029',gams_file=str(path),output_dir=folder)
-        row=result.tables['额度汇总'].set_index('指数代码').loc['NU116739']
-        self.assertGreater(row['最大可做份数'],0)
+        krw.assert_not_called()
+        self.assertEqual(len(result.tables['额度汇总']),8)
+        self.assertNotIn('NU116739',result.tables['额度汇总']['指数代码'].values)
+        self.assertEqual(result.tables['非美元指数'].set_index('指数代码').loc['NU116739','报价币种'],'KRW')
+        self.assertTrue(result.tables['成分额度明细']['报价币种'].eq('USD').all())
 
     def test_cross_market_same_code_is_not_a_gams_match(self):
         from tail_index.quota import match_gams
@@ -96,7 +72,7 @@ class ToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, \
              patch('tail_index.index_reference.bloomberg_snapshot',side_effect=quotes), \
              patch('tail_index.fx.latest_usd_cny',return_value={'rate':7.2,'provider':'yfinance','quote_date':'2026-10-27'}) as fx:
-            result = orders(ROOT,'20261026','NU119053','金额',720000,currency='CNY',output_dir=folder)
+            result = orders(ROOT,'20261026','NU119053','金额',720000,currency='CNY',quote_source='bloomberg',output_dir=folder)
             self.assertEqual(float(result.tables['委托摘要'].iloc[0]['目标金额_USD']),100000.)
             fx.assert_called_once()
             self.assertEqual(len(list(Path(folder).glob('*'))),2)

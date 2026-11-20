@@ -19,6 +19,9 @@ class FxTests(unittest.TestCase):
         self.assertIsNotNone(importlib.util.find_spec('tail_index.fx'),'缺少统一yfinance汇率模块')
         from tail_index import fx
         self.fx = fx
+        tencent = patch('tail_index.tencent.usd_cny',side_effect=ValueError('腾讯测试不可用'))
+        tencent.start()
+        self.addCleanup(tencent.stop)
         self.now = pd.Timestamp('2026-10-27T09:30:00Z')
         self.history = pd.DataFrame({'Close':[7.3,7.2]},index=pd.to_datetime(['2026-10-27T09:28Z','2026-10-27T09:29Z']))
         self.metadata = {'symbol':'CNY=X','currency':'CNY','exchangeTimezoneName':'Europe/London'}
@@ -67,20 +70,17 @@ class FxTests(unittest.TestCase):
             self.fetch(cache_dir=tmp)
             with patch('yfinance.Ticker',side_effect=RuntimeError('rate limited')), patch.object(self.fx,'_new_session'), \
                  patch.object(self.fx,'_bloomberg_usd_cny',side_effect=RuntimeError('no terminal')):
-                with self.assertRaisesRegex(RuntimeError,'yfinance.*rate limited'):
+                with self.assertRaisesRegex(RuntimeError,'Yahoo.*rate limited'):
                     self.fx.latest_usd_cny(tmp,now=self.now)
 
-    def test_yahoo_failure_falls_back_to_latest_bloomberg_with_reason(self):
-        self.assertTrue(hasattr(self.fx,'_bloomberg_usd_cny'),'缺少彭博备用汇率')
-        backup = {'provider':'Bloomberg','symbol':'USDCNY Curncy','base':'USD','quote':'CNY',
-            'rate':7.15,'quote_time':None,'quote_date':'2026-10-27','fetched_at':self.now.isoformat()}
-        with patch('yfinance.Ticker',side_effect=RuntimeError('rate limited')), \
-             patch.object(self.fx,'_new_session'), patch.object(self.fx,'_bloomberg_usd_cny',return_value=backup) as bbg:
+    def test_tencent_failure_falls_back_to_yahoo_with_reason(self):
+        with patch.object(self.fx,'_yfinance_usd_cny',return_value={
+            'provider':'yfinance', 'rate':7.15, 'fetched_at':self.now.isoformat()}) as yahoo:
             result = self.fx.latest_usd_cny(now=self.now)
         self.assertEqual(result['rate'],7.15)
         self.assertTrue(result['fallback_used'])
-        self.assertIn('rate limited',result['fallback_reason'])
-        bbg.assert_called_once()
+        self.assertIn('腾讯测试不可用',result['fallback_reason'])
+        yahoo.assert_called_once()
 
     def test_bloomberg_fallback_preserves_date_precision_without_inventing_time(self):
         self.assertTrue(hasattr(self.fx,'_bloomberg_usd_cny'),'缺少彭博备用汇率')

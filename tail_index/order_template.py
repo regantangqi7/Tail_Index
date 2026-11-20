@@ -25,6 +25,12 @@ def read_template_markets(template_path):
 
 def resolve_order_identity(ticker, quote, allowed_markets=None):
     """先核实MIC与简称；纳斯达克UW/UQ板块代码兼容，跨交易所仍须一致。"""
+    if quote.get('行情来源')=='腾讯财经':
+        from .tencent import us_market
+        symbol,market = us_market(ticker,quote.get('腾讯代码'))
+        if allowed_markets is not None and market not in allowed_markets:
+            raise ValueError(f'{ticker}对应市场“{market}”不在原模板允许列表内。')
+        return {'证券代码':symbol,'交易市场':market,'行情来源':'腾讯财经','腾讯代码':quote['腾讯代码']}
     match = re.fullmatch(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|PQ|KP) Equity',str(ticker))
     if not match:
         raise ValueError(f'尚未支持或需核对导入代码格式：{ticker}')

@@ -19,7 +19,7 @@ def calculate_orders(basket, quotes, index_ticker, input_type, value, currency, 
 
     def price(ticker):
         if ticker not in quotes.index:
-            raise ValueError(f'缺少彭博行情：{ticker}')
+            raise ValueError(f'缺少成分行情：{ticker}')
         quoted = quotes.loc[ticker,'CRNCY']
         if quoted not in {'USD',*fx_to_usd}:
             raise ValueError(f'{ticker} 币种{quoted}缺少明确汇率，需另行处理汇率。')
@@ -104,9 +104,10 @@ def export_template(detail, output_path, template_path, side, price_type, short_
     allowed = read_template_markets(template_path)
     for _,row in orders.iterrows():
         identity = resolve_order_identity(row['彭博代码'],
-            {'ID_MIC_PRIM_EXCH':row['主交易所MIC'],'EQY_PRIM_EXCH_SHRT':row['彭博主交易所']},allowed)
+            {'ID_MIC_PRIM_EXCH':row.get('主交易所MIC'),'EQY_PRIM_EXCH_SHRT':row.get('彭博主交易所'),
+             '行情来源':row.get('行情来源'),'腾讯代码':row.get('腾讯代码')},allowed)
         if row['证券代码']!=identity['证券代码'] or row['交易市场']!=identity['交易市场']:
-            raise ValueError(f"{row['证券代码']}的导出标的/市场与彭博核对结果不一致。")
+            raise ValueError(f"{row['证券代码']}的导出标的/市场与行情核对结果不一致。")
     workbook = load_workbook(template_path)
     sheet = workbook['委托信息']
     headers = ['证券代码','交易市场','委托方向','价格类型','委托价格',
