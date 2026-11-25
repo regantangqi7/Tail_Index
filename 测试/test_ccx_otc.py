@@ -60,30 +60,32 @@ class CCXOTCTests(unittest.TestCase):
         for code in ['CCX45507','CCX45508','CCX45509']:
             self.assertIn('LKNCY US Equity',loaded[code]['证券代码'].tolist())
 
-    def test_otc_routes_to_system_nasdaq_and_exports_with_verified_identity(self):
+    def test_otc_routes_to_pink_market_and_exports_with_verified_identity(self):
         from tail_index.order_template import resolve_order_identity
         from tail_index.orders import calculate_orders,export_template
         from openpyxl import load_workbook
         for mic,primary in [('PINX','PQ'),('PINX','UV'),('OTCM','PQ'),('OOTC','UV')]:
             with self.subTest(mic=mic,primary=primary):
                 q={'ID_MIC_PRIM_EXCH':mic,'EQY_PRIM_EXCH_SHRT':primary}
-                r=resolve_order_identity('LKNCY US Equity',q,{'纳斯达克'})
-                self.assertEqual(r['交易市场'],'纳斯达克')
+                r=resolve_order_identity('LKNCY US Equity',q,{'粉单市场'})
+                self.assertEqual(r['交易市场'],'粉单市场')
                 self.assertEqual(r['彭博主交易所'],primary)
         from tail_index.quota import security_market_group
         self.assertEqual(security_market_group('OTHER PQ Equity'),'US')
         self.assertEqual(resolve_order_identity('OTHER PQ Equity',{'ID_MIC_PRIM_EXCH':'PINX','EQY_PRIM_EXCH_SHRT':'PQ'},
-                                               {'纳斯达克'})['交易市场'],'纳斯达克')
+                                               {'粉单市场'})['交易市场'],'粉单市场')
         with self.assertRaisesRegex(ValueError,'冲突'):
             resolve_order_identity('LKNCY US Equity',{'ID_MIC_PRIM_EXCH':'PINX','EQY_PRIM_EXCH_SHRT':'UW'})
+        with self.assertRaisesRegex(ValueError,'冲突'):
+            resolve_order_identity('LKNCY US Equity',{'ID_MIC_PRIM_EXCH':'XNAS','EQY_PRIM_EXCH_SHRT':'UW'})
         basket=pd.DataFrame([{'证券代码':'LKNCY US Equity','清单股数':2,'调整后开盘参考价':10}])
         quotes=pd.DataFrame([{'PX_LAST':10,'CRNCY':'USD','ID_MIC_PRIM_EXCH':'PINX','EQY_PRIM_EXCH_SHRT':'PQ'}],index=['LKNCY US Equity'])
-        detail,_=calculate_orders(basket,quotes,'CCX1 Index','份数',3,'USD',{'纳斯达克'})
+        detail,_=calculate_orders(basket,quotes,'CCX1 Index','份数',3,'USD',{'粉单市场'})
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'orders.xlsx';export_template(detail,p,ROOT/'输入/境外委托导入模板.xlsx','买入','市价','否')
             b=load_workbook(p,data_only=True)
             self.assertEqual(b['委托信息']['A2'].value,'LKNCY')
-            self.assertEqual(b['委托信息']['B2'].value,'纳斯达克')
+            self.assertEqual(b['委托信息']['B2'].value,'粉单市场')
             self.assertEqual(b['委托信息']['F2'].value,6)
             b.close()
 

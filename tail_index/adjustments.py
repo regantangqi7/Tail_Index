@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import pandas as pd
 from openpyxl import load_workbook
-from .order_template import read_template_markets
+from .order_template import read_template_markets,normalize_template_market
 
 HEADERS=['证券代码','交易市场','委托方向','价格类型','委托价格','委托数量','金额','金额币种','沽空标识']
 ORDER_COLUMNS=['证券代码','交易市场','委托方向','委托数量','沽空标识']
@@ -26,7 +26,7 @@ def plan_adjustments(target,current,markets,*,require_market=True):
     for ticker in sorted(set(target)|set(current)):
         actual=integer(current.get(ticker,0),ticker+'实际股数')
         goal=integer(target.get(ticker,0),ticker+'目标股数');delta=goal-actual
-        market=markets.get(ticker)
+        market=normalize_template_market(ticker,markets.get(ticker))
         if delta and not market and require_market: raise ValueError(f'{ticker}缺少已核验的交易市场，不按证券后缀猜测')
         summary.append({'证券代码':ticker,'交易市场':market,'实际股数':actual,'理论取整股数':goal,
                         '建议方向':'买入' if delta>0 else '卖出' if delta<0 else '无需调整',
@@ -47,6 +47,8 @@ def export_adjustment_template(orders,output_path,template_path,price_type='MOC'
     """与交易清单相同的原九列模板；允许同文件不同证券买卖，保留辅助页和下拉。"""
     if price_type not in {'MOC','市价'}: raise ValueError('建议调整价格类型支持MOC或市价')
     if orders.empty: raise ValueError('没有非零建议调整，不生成空导入表')
+    orders=orders.copy()
+    orders['交易市场']=[normalize_template_market(s,m) for s,m in zip(orders['证券代码'],orders['交易市场'])]
     allowed=read_template_markets(template_path)
     for _,r in orders.iterrows():
         if r['交易市场'] not in allowed: raise ValueError(f'{r["证券代码"]}交易市场不在原模板允许列表')

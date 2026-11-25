@@ -38,6 +38,20 @@ class AdjustmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'整数'):
             adjustments.plan_adjustments({'A':D('10.1')},{'A':5},{'A':'纳斯达克'})
 
+    def test_pink_market_aliases_and_legacy_lkncy_export(self):
+        from tail_index.quota import GAMS_MARKETS
+        self.assertEqual(GAMS_MARKETS['粉单市场'],'US')
+        self.assertEqual(GAMS_MARKETS['Pink粉单市场'],'US')
+        for market in ['粉单市场','Pink粉单市场','纳斯达克']:
+            with self.subTest(market=market),tempfile.TemporaryDirectory() as tmp:
+                _,orders=adjustments.plan_adjustments({'LKNCY':12},{'LKNCY':10},{'LKNCY':market})
+                self.assertEqual(orders.iloc[0]['交易市场'],'粉单市场')
+                p=Path(tmp)/'orders.xlsx'
+                adjustments.export_adjustment_template(orders,p,ROOT/'输入/境外委托导入模板.xlsx')
+                b=load_workbook(p,data_only=True)
+                self.assertEqual(b['委托信息']['B2'].value,'粉单市场')
+                b.close()
+
     def test_fresh_system_position_prevents_repeating_executed_hedge_adjustment(self):
         from openpyxl import Workbook
         tables={

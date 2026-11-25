@@ -4,6 +4,14 @@ import pandas as pd
 from openpyxl import load_workbook
 
 
+def normalize_template_market(symbol,market):
+    """统一粉单历史回报名称，以及曾被归入纳斯达克的 LKNCY 记录。"""
+    if isinstance(market,str) and (market.strip()=='Pink粉单市场' or
+        (symbol=='LKNCY' and market.strip()=='纳斯达克')):
+        return '粉单市场'
+    return market
+
+
 def read_template_markets(template_path):
     """交易市场以原模板B2的实际下拉选项为准。"""
     book = load_workbook(template_path)
@@ -46,11 +54,10 @@ def resolve_order_identity(ticker, quote, allowed_markets=None):
         'XNYS':({'UN'},'纽交所'),
         # 原模板辅助页明确将P归为“纽交所”；这里保留其NYSE Arca口径。
         'ARCX':({'UP'},'纽交所'),
-        # 用户确认：交易系统将粉单/美国OTC导入市场归为“纳斯达克”。
-        # 仍保留并核对真实MIC和简称，不将证券身份改成UW。
-        'PINX':({'PQ','UV'},'纳斯达克'),
-        'OTCM':({'PQ','UV'},'纳斯达克'),
-        'OOTC':({'UV'},'纳斯达克'),
+        # 原模板支持交易所代码110和中文名称“粉单市场”。
+        'PINX':({'PQ','UV'},'粉单市场'),
+        'OTCM':({'PQ','UV'},'粉单市场'),
+        'OOTC':({'UV'},'粉单市场'),
         'XKRX':({'KP'},'韩国交易所'),
     }
     if mic not in rules:
@@ -58,6 +65,8 @@ def resolve_order_identity(ticker, quote, allowed_markets=None):
     codes,market = rules[mic]
     if primary not in codes:
         raise ValueError(f'{ticker}主交易所MIC与简称冲突：{mic}/{primary}')
+    if match[1]=='LKNCY' and market!='粉单市场':
+        raise ValueError(f'清单代码{ticker}与彭博主交易所{primary}/{mic}冲突，请先核对。')
     nasdaq_segment=(mic in {'XNGS','XNMS','XNAS'} and match[2] in {'UW','UQ'} and primary in {'UW','UQ'})
     if match[2]!='US' and match[2]!=primary and not nasdaq_segment:
         raise ValueError(f'清单代码{ticker}与彭博主交易所{primary}/{mic}冲突，请先核对。')

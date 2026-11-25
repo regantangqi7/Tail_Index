@@ -21,7 +21,8 @@ class TencentTests(unittest.TestCase):
             quotes,_,_=tencent.equity_snapshot(['BRK.B UN Equity','LKNCY US Equity'],now='2026-11-20T10:00Z')
         self.assertIn('usBRK.B',http.call_args.args[0]);self.assertEqual(quotes.iloc[0]['PX_LAST'],10)
         from tail_index.order_template import resolve_order_identity
-        self.assertEqual(resolve_order_identity('LKNCY US Equity',quotes.loc['LKNCY US Equity'],{'纳斯达克'})['交易市场'],'纳斯达克')
+        self.assertEqual(resolve_order_identity('LKNCY US Equity',quotes.loc['LKNCY US Equity'],{'粉单市场'})['交易市场'],'粉单市场')
+        self.assertEqual(tencent.us_market('LKNCY US Equity','LKNCY.PK'),('LKNCY','粉单市场'))
         with self.assertRaisesRegex(ValueError,'冲突'):
             resolve_order_identity('BRK.B UW Equity',quotes.loc['BRK.B UN Equity'])
 
