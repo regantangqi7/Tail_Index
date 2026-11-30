@@ -144,7 +144,7 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
     client_positions = holdings['客户指数持仓']
     codes = list(client_positions.loc[client_positions['指数份数'].ne(0),'指数代码'].drop_duplicates())
     loaded,sources = baskets(root,as_of,codes,refresh_web) if codes else ({},pd.DataFrame(columns=['指数代码','文件']))
-    components,stock_links = [],{}
+    components,stock_links,expected_stock_markets = [],{},{}
     for code,basket in loaded.items():
         require_usd_basket(code,basket)
         for _,row in basket.iterrows():
@@ -152,6 +152,8 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
             symbol = ticker.split()[0]
             if symbol in stock_links and stock_links[symbol]!=ticker: raise ValueError('同名证券存在不同清单链接')
             stock_links[symbol] = ticker
+            if row.get('清单交易市场')=='粉单市场':
+                expected_stock_markets[symbol]='粉单市场'
             components.append({'指数代码':code,'证券代码':symbol,'证券名称':row['证券简称'],
                 '每份指数股数':row['清单股数'],'清单日期':basket.attrs['清单日期']})
     client_stocks = holdings['客户指数股票持仓']
@@ -165,7 +167,8 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
     suppliers={code:basket.attrs.get('校验口径',{}).get('供应商') for code,basket in loaded.items()}
     iq,sq = closing_prices(root,as_of,codes,stock_links,refresh=refresh_quotes,manual_indices=manual,
                           manual_stocks=manual_stocks,quote_source=quote_source,host=bbg_host,port=bbg_port,
-                          allow_missing_indices=True,supplier_indices=suppliers)
+                          allow_missing_indices=True,supplier_indices=suppliers,
+                          expected_stock_markets=expected_stock_markets)
     components = pd.DataFrame(components,columns=['指数代码','证券代码','证券名称','每份指数股数','清单日期'])
     tables = value_and_track(data,components,iq,sq,as_of)
     missing_indices=sorted(set(codes)-set(iq['指数代码']))
@@ -206,7 +209,8 @@ def live_context(root,as_of,index_code,refresh_web,host,port,order_fields=False,
         quotes,warnings,started = equity_snapshot(tickers)
     elif quote_source=='bloomberg':
         from .index_reference import bloomberg_snapshot,validate_quote_dates
-        extra = ('NAME','EQY_PRIM_EXCH_SHRT','ID_MIC_PRIM_EXCH') if order_fields else ('NAME',)
+        has_otc = '清单交易市场' in basket and basket['清单交易市场'].eq('粉单市场').any()
+        extra = ('NAME','EQY_PRIM_EXCH_SHRT','ID_MIC_PRIM_EXCH') if order_fields or has_otc else ('NAME',)
         quotes,warnings,started = bloomberg_snapshot(tickers+[code+' Index'],host,port,required_tickers=tickers,extra_fields=extra)
         validate_quote_dates(quotes,tickers,datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d'))
     else:

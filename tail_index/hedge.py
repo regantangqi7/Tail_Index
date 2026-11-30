@@ -83,7 +83,8 @@ def inventory_checks(root,as_of,tables):
                 if date!=as_of: raise ValueError(f'本日清单缺失，缓存清单日期为{date}')
                 components.extend({'指数代码':code,'证券代码':r['证券代码'].split()[0],
                                    '每份指数股数':r['清单股数'],
-                                   '市场组':security_market_group(r['证券代码'])}
+                                   '市场组':security_market_group(r['证券代码']),
+                                   '清单交易市场':r.get('清单交易市场','')}
                                   for _,r in basket.iterrows())
                 sources.extend({'指数代码':code,'理论清单日期':date,**f} for f in files)
             except (ValueError,OSError,KeyError,BadZipFile) as error:

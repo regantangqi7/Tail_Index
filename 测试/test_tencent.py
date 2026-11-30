@@ -40,11 +40,11 @@ class TencentTests(unittest.TestCase):
     def test_history_uses_exact_unadjusted_daily_row(self):
         snapshot=payload('usAAA','AAA.OQ','2026-11-19 16:00:00')
         history={'code':0,'data':{'usAAA.OQ':{'day':[['2026-11-17','20','21','22','19']]}}}
-        with patch.object(tencent,'get_bytes',side_effect=[snapshot,json.dumps(history).encode()]):
+        with patch.object(tencent,'utc_now',return_value=tencent.utc_now('2026-11-20T10:00Z')), patch.object(tencent,'get_bytes',side_effect=[snapshot,json.dumps(history).encode()]):
             rows,notes=tencent.stock_closes(['AAA UW Equity'],'20261117')
             self.assertEqual(rows['AAA UW Equity']['PX_LAST'],21)
             self.assertEqual(notes,[])
-        with patch.object(tencent,'get_bytes',side_effect=[snapshot,json.dumps(history).encode()]):
+        with patch.object(tencent,'utc_now',return_value=tencent.utc_now('2026-11-20T10:00Z')), patch.object(tencent,'get_bytes',side_effect=[snapshot,json.dumps(history).encode()]):
             rows,notes=tencent.stock_closes(['AAA UW Equity'],'20261118')
             self.assertFalse(rows);self.assertIn('AAA',notes[0])
 
@@ -58,3 +58,22 @@ class TencentTests(unittest.TestCase):
                 i,s=closing_prices(root,'20261117',['CCX1'],{'AAA':'AAA UW Equity'},manual_indices=manual)
             self.assertEqual(i.iloc[0]['参考点位'],100)
             self.assertEqual(s.iloc[0]['当前价格'],21)
+
+
+    def test_new_otc_symbols_use_reported_quote_codes_for_history_and_reject_conflict(self):
+        from tail_index.market import closing_prices
+        snapshot=payload('usTCEHY','TCEHY.PS','2026-11-19 16:00:00')
+        history={'code':0,'data':{'usTCEHY.PS':{'day':[['2026-11-17','20','21','22','19']]}}}
+        with patch.object(tencent,'utc_now',return_value=tencent.utc_now('2026-11-20T10:00Z')), patch.object(tencent,'get_bytes',side_effect=[snapshot,json.dumps(history).encode()]):
+            closes,notes=tencent.stock_closes(['TCEHY US Equity'],'20261117')
+        self.assertEqual(closes['TCEHY US Equity']['行情代码'],'usTCEHY.PS')
+        self.assertEqual(notes,[])
+        with tempfile.TemporaryDirectory() as tmp:
+            fetched=closes
+            with patch.object(tencent,'stock_closes',return_value=(fetched,[])):
+                _,s=closing_prices(Path(tmp),'20261117',[],{'TCEHY':'TCEHY US Equity'},expected_stock_markets={'TCEHY':'粉单市场'})
+                self.assertEqual(s.iloc[0]['当前价格'],21)
+            fetched['TCEHY US Equity']['行情代码']='usTCEHY.OQ'
+            with patch.object(tencent,'stock_closes',return_value=(fetched,[])):
+                with self.assertRaisesRegex(ValueError,'市场.*冲突'):
+                    closing_prices(Path(tmp),'20261117',[],{'TCEHY':'TCEHY US Equity'},refresh=True,expected_stock_markets={'TCEHY':'粉单市场'})

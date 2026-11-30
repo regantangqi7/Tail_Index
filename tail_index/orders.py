@@ -55,12 +55,13 @@ def calculate_orders(basket, quotes, index_ticker, input_type, value, currency, 
     rows = []
     for _, row in basket.iterrows():
         ticker = row['证券代码']
-        identity = resolve_order_identity(ticker,quotes.loc[ticker],allowed_markets)
+        expected_market = row.get('清单交易市场','')
+        identity = resolve_order_identity(ticker,quotes.loc[ticker],allowed_markets,expected_market=expected_market)
         shares = positive_decimal(row['清单股数'], f'{ticker} 每份股数')
         stock_price = price(ticker)
         theoretical = units * shares
         quantity = int(theoretical.quantize(Decimal('1'), rounding=ROUND_HALF_UP))
-        rows.append({'彭博代码':ticker, **identity,
+        rows.append({'彭博代码':ticker, **identity,'清单交易市场':expected_market,
             '报价币种':quotes.loc[ticker,'CRNCY'],'最新参考价_原币':float(quotes.loc[ticker,'PX_LAST']),
             '每份股数':float(shares), '理论股数':float(theoretical), '委托数量':quantity,
             '参考金额_原币':float(quantity*Decimal(str(quotes.loc[ticker,'PX_LAST']))),
@@ -105,7 +106,8 @@ def export_template(detail, output_path, template_path, side, price_type, short_
     for _,row in orders.iterrows():
         identity = resolve_order_identity(row['彭博代码'],
             {'ID_MIC_PRIM_EXCH':row.get('主交易所MIC'),'EQY_PRIM_EXCH_SHRT':row.get('彭博主交易所'),
-             '行情来源':row.get('行情来源'),'腾讯代码':row.get('腾讯代码')},allowed)
+             '行情来源':row.get('行情来源'),'腾讯代码':row.get('腾讯代码')},allowed,
+             expected_market=row.get('清单交易市场'))
         if row['证券代码']!=identity['证券代码'] or row['交易市场']!=identity['交易市场']:
             raise ValueError(f"{row['证券代码']}的导出标的/市场与行情核对结果不一致。")
     workbook = load_workbook(template_path)

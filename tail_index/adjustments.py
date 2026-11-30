@@ -112,6 +112,7 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
     markets={};groups={}
     if '市场组' in components:
         for _,c in components.iterrows(): groups.setdefault(c['证券代码'],set()).add(c['市场组'])
+    otc_symbols = set(components.loc[components['清单交易市场'].eq('粉单市场'),'证券代码']) if '清单交易市场' in components else set()
     stocks=tables['股票成交']
     if '交易市场' in stocks:
         for _,r in stocks.sort_values(['日期','源行'],kind='stable').iterrows():
@@ -121,6 +122,16 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
                 groups.setdefault(r['证券代码'],set()).add(group)
                 markets[r['证券代码']]=market
     if any(len(v)>1 for v in groups.values()): raise ValueError('同名证券存在跨市场组记录，请按市场拆分，不能按代码合并')
+    # 已知粉单的旧回报可能仍记录为纳斯达克。仅兼容这个历史别名，
+    # 其他交易所冲突必须核对，不能静默覆盖。不会改写原成交。
+    def adjustment_market(ticker, market):
+        if ticker not in otc_symbols:
+            return market
+        if market is not None and market not in {'粉单市场','Pink粉单市场','纳斯达克'}:
+            raise ValueError(f'{ticker}清单粉单市场与成交/持仓市场{market}冲突，请核对')
+        return '粉单市场'
+    for ticker in otc_symbols:
+        markets[ticker]=adjustment_market(ticker, markets.get(ticker))
     current=tables['汇总股票持仓'].set_index('证券代码')['证券数量'].to_dict()
     summary,_=plan_adjustments(target,current,markets,require_market=False)
     tables['建议调整汇总']=summary
@@ -156,7 +167,8 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
         if r.get('证券类别') not in {'股票','存托凭证','单市场ETF','跨市场ETF'}:
             raise ValueError(f'{ticker}账户持仓证券类别{r.get("证券类别")}未支持，不能默认为零持仓')
         if ticker in account: raise ValueError(f'{ticker}账户持仓存在重复或跨市场记录，请拆分核对')
-        account[ticker]=integer(r['当前数量'],ticker+'账户持仓');markets[ticker]=market
+        account[ticker]=integer(r['当前数量'],ticker+'账户持仓')
+        markets[ticker]=adjustment_market(ticker,market)
     if unallocated is not None and not unallocated.empty:
         differences=[{'证券代码':t,'业务已入账股数':integer(current.get(t,0),t+'业务持仓'),
                       '系统文件股数':account.get(t,Decimal(0)),

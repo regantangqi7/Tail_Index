@@ -20,7 +20,7 @@ class CCXOTCTests(unittest.TestCase):
         with patch('tail_index.website.required_files',side_effect=lambda d,day:d['files']):
             update_website('20261026',root/'缓存/网站',session=session)
 
-    def test_otc_override_preserves_source_and_matches_gams(self):
+    def test_otc_suffix_preserves_source_and_matches_gams(self):
         from tail_index.quota import match_gams
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp);self.snapshot(p)
@@ -43,15 +43,73 @@ class CCXOTCTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'尚未映射'):baskets(p,'20261026',['CCX2'])
             with self.assertRaisesRegex(ValueError,'尚未映射'):baskets(p,'20261026')
 
-    def test_unknown_suffix_does_not_guess_all_otc_and_bad_prices_still_stop(self):
+    def test_new_otc_symbols_automatically_map_but_unknown_suffix_still_stops(self):
         from tail_index.api import baskets
-        with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp);self.snapshot(p,second='UNVERIFIED.OO')
-            _,s=baskets(p,'20261026',skip_unmapped=True)
-            self.assertIn('UNVERIFIED.OO',s.loc[s['未映射原因'].notna()].iloc[0]['未映射证券代码'])
+        from tail_index.quota import match_gams
+        for ticker in ('TCEHY.OO','FUTUREX.OO'):
+            with self.subTest(ticker=ticker), tempfile.TemporaryDirectory() as tmp:
+                p=Path(tmp);self.snapshot(p,second=ticker)
+                loaded,sources=baskets(p,'20261026',skip_unmapped=True)
+                self.assertEqual(set(loaded),{'CCX1','CCX2'})
+                row=loaded['CCX2'].iloc[0]
+                symbol=ticker.split('.')[0]
+                self.assertEqual(row['证券代码'],symbol+' US Equity')
+                self.assertEqual(row['清单交易市场'],'粉单市场')
+                self.assertEqual(row['源证券代码'],ticker)
+                self.assertEqual(row['报价币种'],'USD')
+                c=loaded['CCX2'].copy();c['彭博代码']=c['证券代码'];c['证券代码']=symbol
+                g=pd.DataFrame([{'证券代码':symbol,'市场名称':'粉单市场','理论可用':100000}])
+                self.assertEqual(match_gams(c,g).iloc[0]['理论可用'],100000)
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp);self.snapshot(p,bad_price=True)
             with self.assertRaisesRegex(ValueError,'正有限'):baskets(p,'20261026',skip_unmapped=True)
+
+    def test_new_otc_order_uses_quote_market_and_rejects_non_otc(self):
+        from tail_index.orders import calculate_orders,export_template
+        from tail_index.index_reference import calculate_index_reference
+        from openpyxl import load_workbook
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp);self.snapshot(p,second='TCEHY.OO')
+            basket,_,_=load_index_basket('CCX2','20261026',p/'缓存/网站')
+            for venue in ('PS','PK'):
+                quotes=pd.DataFrame([{'PX_LAST':10,'CRNCY':'USD','行情来源':'腾讯财经','腾讯代码':'TCEHY.'+venue}],index=['TCEHY US Equity'])
+                detail,_=calculate_orders(basket,quotes,'CCX2 Index','份数',3,'USD',{'粉单市场'})
+                self.assertEqual(detail.iloc[0]['交易市场'],'粉单市场')
+                self.assertEqual(detail.iloc[0]['委托数量'],6)
+                path=p/f'orders_{venue}.xlsx'
+                export_template(detail,path,ROOT/'输入/境外委托导入模板.xlsx','买入','市价','否')
+                b=load_workbook(path,data_only=True)
+                self.assertEqual(b['委托信息']['B2'].value,'粉单市场')
+                b.close()
+            quotes.loc['TCEHY US Equity','腾讯代码']='TCEHY.OQ'
+            with self.assertRaisesRegex(ValueError,'市场.*冲突|冲突.*市场'):
+                calculate_index_reference(basket,quotes,'CCX2 Index')
+            with self.assertRaisesRegex(ValueError,'市场.*冲突|冲突.*市场'):
+                calculate_orders(basket,quotes,'CCX2 Index','份数',3,'USD')
+            quotes=pd.DataFrame([{'PX_LAST':10,'CRNCY':'USD','ID_MIC_PRIM_EXCH':'XNYS','EQY_PRIM_EXCH_SHRT':'UN'}],index=['TCEHY US Equity'])
+            with self.assertRaisesRegex(ValueError,'市场.*冲突|冲突.*市场'):
+                calculate_orders(basket,quotes,'CCX2 Index','份数',3,'USD')
+
+    def test_inventory_adjustment_prefers_explicit_otc_basket_market(self):
+        from tail_index.adjustments import inventory_suggestions
+        from openpyxl import Workbook
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp);self.snapshot(p,second='TCEHY.OO')
+            tables={'客户指数持仓':pd.DataFrame([['甲','CCX2',10]],columns=['客户名称','指数代码','指数份数']),
+                    '客户指数股票持仓':pd.DataFrame([['甲','CCX2','TCEHY',5]],columns=['客户名称','指数代码','证券代码','证券数量']),
+                    '股票成交':pd.DataFrame([['TCEHY','纳斯达克',pd.Timestamp('2026-10-26'),2]],columns=['证券代码','交易市场','日期','源行']),
+                    '汇总股票持仓':pd.DataFrame([['TCEHY',5]],columns=['证券代码','证券数量'])}
+            # Test fixture is dated Oct23, explicitly pass the equivalent Oct23 coefficients
+            basket,_,_=load_index_basket('CCX2','20261026',p/'缓存/网站')
+            components=pd.DataFrame([{'指数代码':'CCX2','证券代码':'TCEHY','每份指数股数':basket.iloc[0]['清单股数'],
+                                      '市场组':'US','清单交易市场':basket.iloc[0]['清单交易市场']}])
+            path=p/'position.xlsx';b=Workbook();s=b.active
+            s.append(['日期','组合编号','证券代码','交易市场','证券类别','当前数量'])
+            s.append(['20261026','600180','TCEHY','纳斯达克','股票',5]);b.save(path);b.close()
+            orders,_=inventory_suggestions(p,'20261026',tables,components,position_file=path)
+            self.assertEqual(tables['建议调整汇总'].iloc[0]['交易市场'],'粉单市场')
+            self.assertEqual(orders.iloc[0]['交易市场'],'粉单市场')
+            self.assertEqual(orders.iloc[0]['委托数量'],15)
 
     def test_real_november19_cache_loads_all_35_indices(self):
         from tail_index.api import baskets

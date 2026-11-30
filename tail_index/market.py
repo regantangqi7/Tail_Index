@@ -37,7 +37,7 @@ def validate_closes(frame,codes,as_of):
 
 
 def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_indices='',manual_stocks='',
-                   quote_source='tencent',host='localhost',port=8194,allow_missing_indices=False,supplier_indices=None):
+                   quote_source='tencent',host='localhost',port=8194,allow_missing_indices=False,supplier_indices=None,expected_stock_markets=None):
     require_completed_session(as_of)
     daykey = day(as_of)
     date = pd.Timestamp(daykey).strftime('%Y-%m-%d')
@@ -113,6 +113,15 @@ def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_ind
     sq = validate_closes(stk.rename(columns={'证券代码':'代码','当前价格':'价格'}),list(stock_links),daykey)
     for _,row in pd.concat([iq,sq]).iterrows():
         if row['链接'] != links[row['代码']]: raise ValueError(f'{row["代码"]}缓存行情链接与本次估值证券不同，请刷新行情')
+    # 既有US行情标识仍可复用；若有腾讯真实行情代码，核实其市场与当前清单一致。
+    from .tencent import us_market
+    for _,row in sq.iterrows():
+        expected=(expected_stock_markets or {}).get(row['代码'])
+        raw=row.get('行情代码')
+        if expected and isinstance(raw,str) and raw.startswith('us'):
+            _,market=us_market(links[row['代码']],raw[2:])
+            if market!=expected:
+                raise ValueError(f'{row["代码"]}清单市场{expected}与收盘行情市场{market}冲突，请核对')
     if missing or refresh or manual_indices or manual_stocks or supplier_points:
         atomic_json(path,{'估值日':date,'获取时间':datetime.now(ZoneInfo('Asia/Taipei')).isoformat(),
                           '收盘时间校验':'已过指定日纽约时间16:15；只接受指定日收盘价',

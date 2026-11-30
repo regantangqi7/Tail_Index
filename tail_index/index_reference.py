@@ -12,10 +12,9 @@ from tail_index.indexdata import latest_file, discover_indices
 from tail_index.website import open_snapshot
 
 
-# 单证券显式例外；不能从未核实的新后缀推断交易所。
-# LKNCY OTC: https://investor.luckincoffee.com/investor-faqs
-# Bloomberg LKNCY US: https://hk-official.cmbi.info/upload/1c585882-88bb-4079-ab80-c7268f3542ea.pdf
-CCX_SECURITY_OVERRIDES = {'LKNCY.OO':'LKNCY US Equity'}
+# CCX清单已核对的市场后缀。OO沿用US行情标识以兼容既有缓存，
+# 显式保留粉单市场属性，由真实行情核验交易所，不按股票代码白名单处理。
+CCX_MARKET_SUFFIXES = {'O':' UW Equity','N':' UN Equity','OO':' US Equity'}
 
 
 class UnmappedSecurityError(ValueError):
@@ -58,7 +57,13 @@ def calculate_index_reference(basket, quotes, index_ticker, *, fx_to_usd=None):
         ticker = row['证券代码']
         if ticker not in quotes.index:
             raise ValueError(f'缺少成分股行情：{ticker}')
-        currency = quotes.loc[ticker,'CRNCY']
+        quote = quotes.loc[ticker]
+        # 合成点位也核对实际行情市场；离线价格表可不含交易所字段。
+        if row.get('清单交易市场')=='粉单市场' and (
+                quote.get('行情来源')=='腾讯财经' or 'ID_MIC_PRIM_EXCH' in quote):
+            from .order_template import resolve_order_identity
+            resolve_order_identity(ticker,quote,expected_market='粉单市场')
+        currency = quote['CRNCY']
         rate = Decimal(1) if currency=='USD' else positive_decimal(
             (fx_to_usd or {}).get(currency),f'{ticker} {currency}兑USD汇率')
         shares = positive_decimal(row['清单股数'],f'{ticker}每份股数')
@@ -221,13 +226,17 @@ def load_index_basket(index_code, as_of, website_dir):
     if item['provider'] == 'ccx':
         original['源证券代码'] = original['证券代码']
         tickers = original['证券代码'].astype('string').str.strip().str.upper()
-        # RIC .O为纳斯达克，.N为纽交所；不能把所有CCX成分都改成UW。
-        parsed = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*)\.(O|N)$', expand=True)
-        mapped = parsed[0] + parsed[1].map({'O':' UW Equity','N':' UN Equity'})
-        mapped = mapped.fillna(tickers.map(CCX_SECURITY_OVERRIDES))
+        parsed = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*(?:\.[A-Z0-9]+)?)\.(OO|O|N)$', expand=True)
+        mapped = parsed[0] + parsed[1].map(CCX_MARKET_SUFFIXES)
         if mapped.isna().any():
             raise UnmappedSecurityError(index_code,tickers.loc[mapped.isna()].tolist())
         original['证券代码'] = mapped
+        original['清单交易市场'] = parsed[1].map({'OO':'粉单市场'}).fillna('')
+    # 其他供应商明确使用的粉单交易所标识也进入共用市场属性。
+    if '清单交易市场' not in original:
+        original['清单交易市场']=''
+    explicit_otc=original['证券代码'].astype('string').str.endswith((' PQ Equity',' UV Equity'),na=False)
+    original.loc[explicit_otc,'清单交易市场']='粉单市场'
     basket,exits=active_basket(original,index_code)
     currencies=[]
     for _,row in basket.iterrows():

@@ -42,7 +42,7 @@ REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；�
 OUTPUT_DIR = "输出"
 ''',
      'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, stock_close_file=STOCK_CLOSE_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, output_dir=OUTPUT_DIR)'),
-    ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，再生成原生委托模板。导入后备注填写指数代码_分笔号_客户名称，同批回补沿用原备注。',
+    ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，再生成原生委托模板；CCX的.OO标的自动识别为粉单市场并核验行情。导入后备注填写指数代码_分笔号_客户名称，同批回补沿用原备注。',
 '''AS_OF = "20261026"             # 清单选择日；请改为本次业务所需日期
 INDEX_CODE = ""                # 必填，例如 NU119053
 INPUT_TYPE = "金额"            # 金额 / 份数（整数）
