@@ -13,7 +13,7 @@ CCX_CAP_CNY = Decimal('3000000000')
 
 
 def load_quota_inventory(root, as_of, codes, *, report_dir=''):
-    from .reports import load_index_reports,execution_rows_for_day,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups
+    from .reports import load_index_reports,execution_rows_for_day,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups,parse_index_remark
     folder=Path(report_dir or '输入/成交回报')
     if not folder.is_absolute(): folder=Path(root)/folder
     alias_path=Path(root)/'输入/客户映射.json'
@@ -31,8 +31,11 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
         day_trades = trades.loc[trades['日期'].eq(pd.Timestamp(date))]
         correction_codes = set()
         for n,row in detail_rows:
-            code=str(row.get('备注') or '').strip().upper().split('_')[0]
+            code=str(row.get('备注') or '').strip().split('_',1)[0].strip().upper()
             if code not in codes: continue
+            parsed=parse_index_remark(row.get('备注'))
+            if parsed is None: raise ValueError(f'{path.name}!{n}指数备注格式无效：{row.get("备注")}')
+            _,_,hint=parsed
             try: qty=Decimal(str(row.get('成交数量')))
             except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{path.name}!{n}成交数量无效') from exc
             if not qty.is_finite() or qty<0: raise ValueError(f'{path.name}!{n}成交数量无效')
@@ -46,28 +49,31 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
             registered = day_trades.loc[day_trades['指数代码'].eq(code)]
             if registered.empty:
                 raise ValueError(f'{date}/{code}原始明细有成交但隔夜回报尚未入库，请补充正式隔夜回报')
-            if not registered['买卖方向'].eq(direction).any():
+            if hint or not registered['买卖方向'].eq(direction).any():
                 correction_codes.add(code)
         # 同指数当天可同时有其他客户的正常卖出；仍须逐备注核对景林式回调。
         batch_sides = {}
         for _, row in detail_rows:
-            remark = str(row.get('备注') or '').strip().upper()
-            code = remark.split('_')[0]
-            if code in codes and Decimal(str(row.get('成交数量') or 0)) > 0:
+            parsed=parse_index_remark(row.get('备注'))
+            if parsed and parsed[0] in codes and Decimal(str(row.get('成交数量') or 0)) > 0:
+                code,remark,_=parsed
                 batch_sides.setdefault((code,remark),set()).add(str(row.get('委托方向')).strip())
         correction_codes.update(code for (code,_),sides in batch_sides.items() if len(sides)>1)
         for code in sorted(correction_codes):
             matching_rows = [(n, row) for n, row in detail_rows
-                             if str(row.get('备注') or '').strip().upper().split('_')[0] == code]
+                             if str(row.get('备注') or '').strip().split('_',1)[0].strip().upper() == code]
             stock, _ = raw_execution_rows(path,date,[code],source_rows=matching_rows)
             registered = day_trades.loc[day_trades['指数代码'].eq(code)].rename(columns={
                 '指数代码':'代码','买卖方向':'交易方向','交易份数':'数量',
                 '指数点位':'成交均价','交易金额':'成交金额','客户名称':'交易对手',
             })
-            raw_inventory_groups(stock,registered.set_index('源行').to_dict('index'),{},date)
+            relevant=registered.set_index('源行').to_dict('index')
+            matched=raw_inventory_groups(stock,relevant,aliases,date)
+            if set(relevant)!={n for _,_,n in matched}:
+                raise ValueError(f'{date}/{code}存在未配对隔夜记录，请核对客户及成交备注')
         if sha256(path)!=digest: raise ValueError(f'读取期间回报已变化：{path.name}')
         sources=pd.concat([sources,pd.DataFrame([{'业务日期':date,'类型':'成交完整性检查（不作库存成本）',
-            '源文件':path.name,'SHA256':digest,'读取状态':f'已核对隔夜记录及同备注反向对冲；跨日未采用{len(other_days)}行'}])],ignore_index=True)
+            '源文件':path.name,'SHA256':digest,'读取状态':f'已核对隔夜记录、备注客户及同备注反向对冲；跨日未采用{len(other_days)}行'}])],ignore_index=True)
     if alias_path.exists():
         sources=pd.concat([sources,pd.DataFrame([{'类型':'客户映射','源文件':alias_path.name,
             'SHA256':sha256(alias_path)}])],ignore_index=True)

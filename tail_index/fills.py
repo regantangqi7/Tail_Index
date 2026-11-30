@@ -144,10 +144,13 @@ def infer_report_groups(stocks, baskets):
     """按指数/备注/方向分笔，含客户列时另分客户；汇总重算逐股VWAP。"""
     original_stocks = stocks.copy()
     stocks = prepare_inverse_trades(stocks)
-    batches,totals,details = [],[],[]
+    batches,totals,clients,details = [],[],[],[]
     batch_keys=(['客户名称'] if '客户名称' in stocks else [])+['指数代码','备注','买卖方向']
-    for level,keys,target in [('分笔',batch_keys,batches),
-                              ('指数汇总',['指数代码','买卖方向'],totals)]:
+    levels=[('分笔',batch_keys,batches)]
+    if '客户名称' in stocks:
+        levels.append(('客户指数汇总',['客户名称','指数代码','买卖方向'],clients))
+    levels.append(('指数汇总',['指数代码','买卖方向'],totals))
+    for level,keys,target in levels:
         for key,group in stocks.groupby(keys,sort=False):
             labels = dict(zip(keys,key))
             code = labels['指数代码']
@@ -187,7 +190,7 @@ def infer_report_groups(stocks, baskets):
             details.append(detail)
     from .hedge import execution_warnings
     warnings = execution_warnings(original_stocks)
-    for table in (totals,batches):
+    for table in (totals,batches,clients):
         for row in table:
             affected = warnings.loc[warnings['指数代码'].eq(row['指数代码'])]
             if row.get('备注') is not None: affected=affected.loc[affected['备注'].eq(row['备注'])]
@@ -195,6 +198,10 @@ def infer_report_groups(stocks, baskets):
             row['对冲需核查'] = not affected.empty
             if row['对冲需核查']:
                 row['反算状态'] += '；对冲需核查，反算结果仅供核对'
-    return {'指数汇总':pd.DataFrame(totals),'逐笔反算':pd.DataFrame(batches),
-            '成分反算':pd.concat(details,ignore_index=True),'对冲检查':warnings}
+    result={'逐笔反算':pd.DataFrame(batches)}
+    if '客户名称' in stocks:
+        result['客户指数汇总']=pd.DataFrame(clients)
+    result.update({'指数汇总':pd.DataFrame(totals),
+                   '成分反算':pd.concat(details,ignore_index=True),'对冲检查':warnings})
+    return result
 

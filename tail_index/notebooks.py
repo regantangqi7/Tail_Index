@@ -21,7 +21,7 @@ from tail_index.notebooks import show
 '''
 
 SPECS = [
-    ('01_库存管理', '客户及指数成交取隔夜回报，实际股票取现货明细。FIFO列示剩余名义本金；异常净头寸提示核查，有本日缓存时显示理论股数及建议调整股数。',
+    ('01_库存管理', '客户及指数成交取隔夜回报，实际股票取现货明细；新备注客户参与配对核验。FIFO列示剩余名义本金；异常净头寸提示核查，有本日缓存时显示理论股数及建议调整股数。',
 '''AS_OF = None                   # 自动取最新成交日；历史截止日可填YYYYMMDD
 REPORT_DIR = "输入/成交回报"      # 现货委托明细与隔夜回报；保留完整历史
 OUTPUT_DIR = "输出"              # 同日期重跑替换同一份库存表
@@ -32,7 +32,7 @@ ADJUSTMENT_PORTFOLIO = "600180"
 ADJUSTMENT_PRICE_TYPE = "MOC"    # MOC / 市价
 ''',
      'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR, adjustment_as_of=ADJUSTMENT_AS_OF, position_file=POSITION_FILE, export_adjustment_import=EXPORT_ADJUSTMENT_IMPORT, adjustment_portfolio=ADJUSTMENT_PORTFOLIO, adjustment_price_type=ADJUSTMENT_PRICE_TYPE)'),
-    ('02_持仓跟踪', '按指定日收盘价跟踪；原客户指数账保留，独立对冲调整及组合迁移真实成交单列未分配损益，并在业务损益总览合计；汇总股票持仓含独立调整，客户归属暂不改写。',
+    ('02_持仓跟踪', '按指定日收盘价跟踪；新备注客户与隔夜回报配对核验，原客户指数账保留，独立对冲调整及组合迁移真实成交单列未分配损益，并在业务损益总览合计；汇总股票持仓含独立调整，客户归属暂不改写。',
 '''AS_OF = "20261026"             # 收盘估值日；只接受该日价格
 REPORT_DIR = "输入/成交回报"
 INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、价格日期、来源
@@ -42,7 +42,7 @@ REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；�
 OUTPUT_DIR = "输出"
 ''',
      'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, stock_close_file=STOCK_CLOSE_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, output_dir=OUTPUT_DIR)'),
-    ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，再生成原生委托模板。',
+    ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，再生成原生委托模板。导入后备注填写指数代码_分笔号_客户名称，同批回补沿用原备注。',
 '''AS_OF = "20261026"             # 清单选择日；请改为本次业务所需日期
 INDEX_CODE = ""                # 必填，例如 NU119053
 INPUT_TYPE = "金额"            # 金额 / 份数（整数）
@@ -72,7 +72,7 @@ REFRESH_WEB = False
 OUTPUT_DIR = "输出"
 ''',
      'api.reference(ROOT, AS_OF, INDEX_CODE, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
-    ('06_成交反算', '支持境外现货委托明细，无需客户名称；按指数/备注/方向反算分笔及汇总点位，兼容旧股票回报。',
+    ('06_成交反算', '支持境外现货委托明细：备注为指数代码_分笔号_客户名称，按客户分笔、客户指数汇总及全指数汇总反算，兼容旧备注和旧股票回报。',
 '''REPORT_FILE = "输入/成交回报/境外现货委托明细20261102.xlsx"  # 唯一必填：日期从文件名读取
 REPORT_CURRENCY = "USD"         # 回报成交金额币种：USD / KRW / CNY
 REPORT_FX_TO_USD = None          # USD无需填写；非USD填写1回报原币对应多少USD
@@ -189,7 +189,8 @@ def show(result,root):
         try: label = str(Path(path).relative_to(root))
         except ValueError: label = str(path)
         display(FileLink(label.replace('\\','/'),result_html_prefix='文件：',result_html_suffix='<br>'))
-    for name,table in list(result.tables.items())[:2]:
+    preview_count = 3 if "客户指数汇总" in result.tables else 2
+    for name,table in list(result.tables.items())[:preview_count]:
         display(Markdown(f'**{name}**（共 {len(table)} 行，预览前 10 行；完整内容见输出文件）'))
         display(table.head(10).style.format(precision=6,na_rep='—',escape='html'))
 

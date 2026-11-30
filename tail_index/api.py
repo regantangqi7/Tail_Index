@@ -353,6 +353,8 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
     raw=rows(source)
     is_raw=bool(raw and '委托序号' in raw[0][1])
     audit=None
+    alias_path=Path(root)/'输入/客户映射.json'
+    aliases=json.loads(alias_path.read_text(encoding='utf-8')) if alias_path.exists() else {}
     if is_raw:
         from .website import ensure_snapshot
         from .indexdata import discover_indices
@@ -364,8 +366,10 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
         stocks,audit=raw_execution_rows(source,date,known_codes,report_currency,source_rows=selected)
         if not other_days.empty: audit=pd.concat([audit,other_days],ignore_index=True)
         if stocks.empty: raise ValueError('原始委托明细中没有可反算的指数实际成交，请核对备注和成交数量')
+        if '客户名称' in stocks:
+            stocks['客户名称']=stocks['客户名称'].map(lambda v: aliases.get(v,v))
     else:
-        stocks = stock_rows(source,date)
+        stocks = stock_rows(source,date,aliases=aliases)
     loaded,sources = baskets(root,date,stocks['指数代码'].unique(),refresh_web)
     for code,basket in loaded.items():
         if basket.attrs['清单日期']!=date:
@@ -384,13 +388,15 @@ def daily_inverse(root,report_file,*,report_currency='USD',report_fx_to_usd=None
                     table[column] = table[column].map(lambda v: None if pd.isna(v) else v*rate if isinstance(v,Decimal) else v*float(rate))
     if sha256(source)!=digest: raise ValueError('读取期间股票回报已变化，请重新运行')
     tables['来源文件'] = pd.concat([pd.DataFrame([{'文件':source.name,'SHA256':digest}]),sources],ignore_index=True)
+    if alias_path.exists():
+        tables['来源文件']=pd.concat([tables['来源文件'],pd.DataFrame([{'文件':alias_path.name,'SHA256':sha256(alias_path)}])],ignore_index=True)
     tables['回报换算'] = pd.DataFrame([{'回报金额币种':report_currency,'换算汇率_USD每原币':rate}])
     return finish(root,'成交反算_'+date,tables,
         '只读取当日股票回报或境外现货委托明细与当日成分清单，无需原单或互换回报。'
         '原始委托仅使用当日成交数量及成交金额，忽略累计字段；非指数业务和零成交逐行保留核对记录。'
-        '原始委托分笔按指数、备注、方向，不要求客户；同指数同方向同备注视为同一笔，不同客户需用不同分笔号。'
+        '新备注为指数代码_分笔号_客户名称；同指数同分笔号可分客户独立反算。旧备注客户留空，不推断归属。'
         '旧格式含客户的股票回报继续按客户、指数、备注、方向分笔；'
-        '指数汇总按指数及方向合并全部客户的股票金额和股数，重算逐股加权均价后合成点位。'
+        '客户指数汇总按客户、指数和方向计算；指数汇总按指数及方向合并全部客户的股票金额和股数，重算逐股加权均价后合成点位。'
         '同批先成交后回补按净股数及净金额合成每股均价，原始买卖金额另列。不同备注的买卖分别汇总。'
         '成交份数按净金额/点位四舍五入（0.5进1）；缺少成分成交价时点位和份数留空。'
         '不推断原委托完成情况，不写正式库存。',output_dir)
@@ -428,8 +434,14 @@ def inverse(root,report_file,order_record,remark,client,*,report_currency='USD',
     if not match: raise ValueError('股票回报文件名缺少日期')
     date = day(match[1])
     if day(record['清单日期'])>date: raise ValueError('原单使用了成交日之后的清单')
-    stocks = stock_rows(source,date)
-    selected = stocks.loc[stocks['备注'].eq(remark.upper())&stocks['客户名称'].eq(client)]
+    from .reports import parse_index_remark
+    parsed=parse_index_remark(remark)
+    if parsed is None: raise ValueError('成交备注格式无效')
+    alias_path=Path(root)/'输入/客户映射.json'
+    aliases=json.loads(alias_path.read_text(encoding='utf-8')) if alias_path.exists() else {}
+    stocks = stock_rows(source,date,aliases=aliases)
+    client=aliases.get(client,client)
+    selected = stocks.loc[stocks['备注'].eq(parsed[1])&stocks['客户名称'].eq(client)]
     if selected.empty: raise ValueError('未找到该备注和客户的股票成交')
     raw_selected = selected.copy()
     selected = prepare_inverse_trades(selected)
