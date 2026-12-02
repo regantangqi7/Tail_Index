@@ -17,6 +17,36 @@ class CurrentChecksTests(unittest.TestCase):
         self.assertNotIn('已对齐',text)
         self.assertIn('暂不能判断',text)
 
+    def test_inventory_front_page_preserves_native_principal_and_missing_checks(self):
+        import pandas as pd
+        import json
+        from openpyxl import load_workbook
+        from test_reports import pair
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            inputs=root/'输入'
+            inputs.mkdir()
+            (inputs/'客户映射.json').write_text(json.dumps({'客户简称':'客户组合'}),encoding='utf-8')
+            pair(inputs,units=4,price=25)
+            result=api.inventory(root,'20261026',report_dir=inputs)
+            self.assertEqual(next(iter(result.tables)),'库存总览')
+            overview=result.tables['库存总览'].iloc[0]
+            self.assertEqual((overview['客户名称'],overview['指数份数'],overview['币种']),('客户组合',4,'USD'))
+            self.assertEqual(overview['FIFO剩余名义本金_原币'],100)
+            self.assertTrue(pd.isna(overview['理论清单日']))
+            checks=result.tables['调整导入说明'].iloc[0]
+            self.assertTrue(pd.isna(checks['待核对证券数']))
+            self.assertTrue(pd.isna(checks['账户差异证券数']))
+            self.assertEqual(checks['核对状态'],'业务持仓核对未完成')
+            book=load_workbook(result.files[0],read_only=True)
+            self.assertEqual(book.sheetnames[:2],['库存总览','调整导入说明'])
+            book.close()
+            invalid=api.inventory(root,'20261026',adjustment_as_of='20261025',report_dir=inputs)
+            state=invalid.tables['调整导入说明'].iloc[0]
+            self.assertIn('早于最新成交日',state['导入状态'])
+            self.assertTrue(pd.isna(state['待核对证券数']))
+            self.assertEqual(invalid.tables['库存总览'].iloc[0]['指数份数'],4)
+
     def test_pre_adjustment_snapshot_cannot_request_a_repeat_trade(self):
         source=ROOT/'输入/组合持仓/境外组合证券20261112.xlsx'
         if not source.exists():self.skipTest('需要本机原调整前持仓文件')
@@ -26,6 +56,10 @@ class CurrentChecksTests(unittest.TestCase):
         self.assertEqual(len(r.files),1)
         self.assertIn('账户库存差异',r.tables)
         self.assertNotIn('账户建议调整',r.tables)
+        status=r.tables['调整导入说明'].iloc[0]
+        self.assertEqual(status['核对状态'],'先核对账户库存差异')
+        self.assertGreater(status['账户差异证券数'],0)
+        self.assertIsNone(status['待核对证券数'])
         self.assertTrue(r.tables['对冲持仓检查'].empty)
 
     def test_completed_adjustments_do_not_reappear_as_customer_trade_advice(self):

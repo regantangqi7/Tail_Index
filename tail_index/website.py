@@ -113,6 +113,8 @@ class WebsiteSnapshot:
     def source_info(self,item):
         if item['path'] in self.manual_files:
             return {'资料来源':'人工补充清单','共享批次':str(self.manual_files[item['path']][1])}
+        if self.records[item['path']].get('source') == 'manual_ccx_supplement':
+            return {'资料来源':'人工补充清单','共享批次':str(self.folder)}
         return {'资料来源':'网站缓存','共享批次':str(self.folder)}
 
     def read(self,item):

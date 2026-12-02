@@ -5,6 +5,69 @@ import pandas as pd
 TAGS={'定制化指数对冲调整':'对冲调整','定制化指数组合调整':'组合迁移'}
 
 
+def correction_pairs(reports, path, as_of):
+    """以用户明确指定的源行和数量计算往返价差，供执行复盘。"""
+    from collections import defaultdict
+    from .reports import day, number
+
+    pairs = pd.read_csv(path, dtype=str, keep_default_na=False, encoding='utf-8-sig')
+    columns = ['调整交易日','原成交文件','原成交行','调整成交文件','调整成交行','配对股数']
+    if not set(columns).issubset(pairs):
+        raise ValueError('纠错配对CSV需要列：'+'、'.join(columns))
+    fills = defaultdict(list)
+    adjustments = getattr(reports,'adjustment_trades',None)
+    for frame, is_adjustment in [(reports.stock_trades,False),(adjustments,True)]:
+        if frame is None or frame.empty:
+            continue
+        for fill in frame.to_dict('records'):
+            if is_adjustment and fill['调整类型'] != '对冲调整':
+                continue
+            fills[str(fill['源文件']),int(fill['源行'])].append((fill,is_adjustment))
+
+    def locate(filename, line):
+        key = (filename.strip(),int(line))
+        if len(fills.get(key,())) != 1:
+            raise ValueError(f'纠错配对无法唯一定位 {filename}!{line}')
+        return key, *fills[key][0]
+
+    used = defaultdict(Decimal)
+    seen_pairs = set()
+    result = []
+    for date, source, line, target, target_line, shares in pairs[columns].itertuples(index=False,name=None):
+        if day(date) > day(as_of):
+            continue
+        original_key, original, _ = locate(source,line)
+        adjusted_key, adjusted, is_adjustment = locate(target,target_line)
+        if (original_key,adjusted_key) in seen_pairs:
+            raise ValueError('纠错配对的两笔源成交重复，请将配对数量汇总到一行')
+        seen_pairs.add((original_key,adjusted_key))
+        if not is_adjustment or day(adjusted['日期']) != day(date):
+            raise ValueError(f'{target}!{target_line}未找到指定日的对冲调整成交')
+        if (original['证券代码'] != adjusted['证券代码'] or original['买卖方向'] == adjusted['买卖方向']
+                or original['币种'] != adjusted['币种']):
+            raise ValueError(f'{source}!{line}与{target}!{target_line}的证券、方向或币种不符合纠错配对')
+        if day(original['日期']) > day(date):
+            raise ValueError('纠错配对的原成交晚于调整')
+        if day(original['日期']) == day(date):
+            end = pd.to_datetime(original.get('末次成交时间_市场'),utc=True)
+            start = pd.to_datetime(adjusted.get('首次成交时间_市场'),utc=True)
+            if pd.isna(end) or pd.isna(start) or end > start:
+                raise ValueError('同日纠错配对需要可核对先后顺序的实际成交时间')
+        qty = number(shares,'纠错配对股数')
+        for key,fill in [(original_key,original),(adjusted_key,adjusted)]:
+            used[key] += qty
+            if used[key] > number(fill['交易数量'],'成交数量'):
+                raise ValueError(f'{key}累计配对数量超过实际成交')
+        original_price = number(original['交易金额'],'成交金额')/number(original['交易数量'],'成交数量')
+        adjusted_price = number(adjusted['交易金额'],'成交金额')/number(adjusted['交易数量'],'成交数量')
+        sign = 1 if adjusted['买卖方向']=='买入' else -1
+        result.append(dict(zip(columns,[date,source,line,target,target_line,qty]),
+            证券代码=adjusted['证券代码'],币种=adjusted['币种'],调整方向=adjusted['买卖方向'],
+            原成交均价=original_price,调整成交均价=adjusted_price,
+            纠错价差成本_原币=qty*(adjusted_price-original_price)*sign))
+    return pd.DataFrame(result,columns=[*columns,'证券代码','币种','调整方向','原成交均价','调整成交均价','纠错价差成本_原币'])
+
+
 def validate_migrations(frame):
     for key,g in frame.loc[frame['调整类型'].eq('组合迁移')].groupby(['日期','证券代码'],sort=False):
         qty=sum((Decimal(str(r['交易数量']))*(1 if r['买卖方向']=='买入' else -1) for _,r in g.iterrows()),Decimal(0))

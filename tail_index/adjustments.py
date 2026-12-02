@@ -204,6 +204,8 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
         if ticker in account: raise ValueError(f'{ticker}账户持仓存在重复或跨市场记录，请拆分核对')
         account[ticker]=integer(r['当前数量'],ticker+'账户持仓')
         markets[ticker]=adjustment_market(ticker,market)
+    if sha256(path)!=digest:
+        raise ValueError('读取期间系统持仓已变化，请重新运行')
     if unallocated is not None and not unallocated.empty:
         differences=[{'证券代码':t,'业务已入账股数':integer(current.get(t,0),t+'业务持仓'),
                       '系统文件股数':account.get(t,Decimal(0)),
@@ -216,5 +218,33 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
     tables['账户建议调整']=account_summary
     current_checks(tables,account_summary,raw_target,basis='本日系统账户实际持仓')
     tables['调整持仓来源']=pd.DataFrame([{'源文件':path.name,'SHA256':digest,'组合编号':portfolio,'持仓日':as_of}])
-    if sha256(path)!=digest: raise ValueError('读取期间系统持仓已变化，请重新运行')
     return orders,'账户建议以本日系统持仓为准；需先完成内部调组合并更新持仓，再生成可导入文件'
+
+
+def inventory_check_status(tables, position_file, portfolio):
+    """可用数量以对应口径核对完成为前提；缺失、冲突时保留空值。"""
+    ledger = tables.get('建议调整汇总')
+    account = tables.get('账户建议调整')
+    differences = tables.get('账户库存差异')
+    result = {'核对依据':'成交回报（业务汇总）', '核对状态':'业务持仓核对未完成',
+              '待核对证券数':None, '账户差异证券数':None}
+    if ledger is None:
+        return result
+    source = ledger
+    if position_file:
+        result['核对依据'] = f'系统组合 {portfolio}'
+        if differences is not None and not differences.empty:
+            result['核对状态'] = '先核对账户库存差异'
+            result['账户差异证券数'] = len(differences)
+            return result
+        if account is None:
+            result['核对状态'] = '系统持仓核对未完成'
+            return result
+        source = account
+        book_qty = ledger.set_index('证券代码')['实际股数']
+        account_qty = account.set_index('证券代码')['实际股数'].reindex(book_qty.index)
+        result['账户差异证券数'] = int(account_qty.ne(book_qty).sum())
+    count = int(source['建议调整股数'].gt(0).sum())
+    result['待核对证券数'] = count
+    result['核对状态'] = '有持仓偏差' if count else '已对齐理论'
+    return result

@@ -36,6 +36,22 @@ class Session:
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_portable_snapshot_retains_manual_provenance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            saved = update_website('20261026',folder,session=Session())
+            with ZipFile(saved.folder) as archive:
+                files = {name:archive.read(name) for name in archive.namelist()}
+            manifest = json.loads(files['manifest.json'])
+            remote = manifest['files'][0]['path']
+            manifest['files'][0]['source'] = 'manual_ccx_supplement'
+            files['manifest.json'] = json.dumps(manifest).encode()
+            with ZipFile(saved.folder,'w',ZIP_DEFLATED) as archive:
+                for name,data in files.items():
+                    archive.writestr(name,data)
+            snapshot = ensure_snapshot(folder,'20261026')
+            self.assertEqual(snapshot.source_info({'path':remote})['资料来源'],'人工补充清单')
+            self.assertEqual(snapshot.source_info({'path':remote})['共享批次'],str(saved.folder))
+
     def test_ccx_mixed_nasdaq_nyse_codes_and_unknown_suffix(self):
         from tail_index.index_reference import load_index_basket
         from tail_index.order_template import resolve_order_identity

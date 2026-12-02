@@ -67,6 +67,16 @@ class AdjustmentTests(unittest.TestCase):
             self.assertEqual(tables['建议调整汇总'].iloc[0]['建议调整股数'],5)
             self.assertTrue(orders.empty)
             self.assertEqual(tables['账户建议调整'].iloc[0]['建议调整股数'],0)
+            status=adjustments.inventory_check_status(tables,p,'600180')
+            self.assertEqual(status['核对状态'],'已对齐理论')
+            self.assertEqual(status['待核对证券数'],0)
+            self.assertEqual(status['账户差异证券数'],1)
+            from unittest.mock import patch
+            unverified={k:v for k,v in tables.items() if k in {'客户指数持仓','股票成交','汇总股票持仓'}}
+            with patch('tail_index.reports.sha256',side_effect=['before','after']):
+                with self.assertRaisesRegex(ValueError,'读取期间系统持仓已变化'):
+                    adjustments.inventory_suggestions(ROOT,'20261112',unverified,components,position_file=p)
+            self.assertNotIn('账户建议调整',unverified)
             with self.assertRaisesRegex(ValueError,'持仓日期'):
                 adjustments.inventory_suggestions(ROOT,'20261111',tables,components,position_file=p)
 

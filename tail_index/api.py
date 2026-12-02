@@ -65,11 +65,16 @@ def inventory(root,as_of,*,report_dir='',output_dir='',adjustment_as_of=None,pos
     as_of=latest if automatic else cutoff
     tables=build_holdings(data)
     from .hedge import inventory_checks
-    from .adjustments import inventory_suggestions,export_adjustment_template,hk_lot_adjustment_orders,GAMS_market_is_hk
+    from .adjustments import (inventory_suggestions, export_adjustment_template, hk_lot_adjustment_orders,
+                              GAMS_market_is_hk, inventory_check_status)
+    from .holdings import inventory_overview
     adjustment_date=day(adjustment_as_of if adjustment_as_of is not None else cutoff)
-    components=inventory_checks(root,adjustment_date,tables)
     orders=None;adjustment_files=[]
     try:
+        if adjustment_date < latest:
+            tables['对冲持仓检查'] = tables['对冲持仓检查'].iloc[:0].copy()
+            raise ValueError(f'核对日{adjustment_date}早于最新成交日{latest}，请使用对应日的库存截止日')
+        components=inventory_checks(root,adjustment_date,tables)
         orders,status=inventory_suggestions(root,adjustment_date,tables,components,
             position_file=position_file,portfolio=adjustment_portfolio)
         if export_adjustment_import and orders is not None:
@@ -95,17 +100,22 @@ def inventory(root,as_of,*,report_dir='',output_dir='',adjustment_as_of=None,pos
                 if '港股整手调整核对' in tables:
                     status+='；港股仅导出不超过精确建议的整手数量，零碎股见核对表'
         elif orders is not None: status='已按本日账户持仓列示建议；生成导入开关关闭，未生成导入文件'
-    except (ValueError,FileNotFoundError) as error:
+    except (ValueError,OSError) as error:
         status='未生成导入：'+str(error)
+    check_status = inventory_check_status(tables,position_file,adjustment_portfolio)
     if '建议调整汇总' not in tables: tables['建议调整汇总']=pd.DataFrame(columns=['证券代码','建议方向','建议调整股数'])
     tables['调整导入说明']=pd.DataFrame([{'建议调整日':adjustment_date,'目标组合':adjustment_portfolio,
-        '价格类型':adjustment_price_type,'导入状态':status,
+        **check_status, '价格类型':adjustment_price_type,'导入状态':status,
         '适用条件':'先完成同券商内部调组合并重新导出本日持仓；跨券商归集当日使用专用合并清单，不重复使用账户理论对齐建议',
         '说明':'原九列模板没有组合字段，必须在交易系统选对资金账户和组合；建议不代表成交。客户流水与系统持仓差异另行核对'}])
     tables['日期说明']=pd.DataFrame([{'库存截止日':as_of,'最新成交日':latest,'建议调整日':adjustment_date,'命名日期含义':'库存截止日',
         '日期选择':'自动取最新成交日' if automatic else '手动指定截止日',
         '成交日期口径':'市场当地交易日；实际北京时间转换校验，美股自动适用纽约冬夏令时'}])
-    result=finish(root,'库存_'+as_of,tables,
+    primary = {'库存总览':inventory_overview(tables,as_of), '调整导入说明':tables['调整导入说明']}
+    for name in ('账户库存差异','账户建议调整','建议调整汇总','汇总股票持仓'):
+        if name in tables:
+            primary[name] = tables[name]
+    result=finish(root,'库存_'+as_of,{**primary,**tables},
         f'库存截止日={as_of}；最新成交日={latest}。'
         '库存累计至指定日，完全按双回报；指数份数、点位、金额直接取互换回报。'
         '股票支持原始现货委托明细或旧股票回报；现货明细按币种、指数、方向、客户和金额唯一配对日间/隔夜回报，客户取正式交易对手。'
@@ -238,7 +248,18 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
         close['收盘价格USD']=pd.to_numeric(close[close_column],errors='coerce')*close['币种'].map({'USD':1,'HKD':float(fx['HKD/USD']['rate'])})
     tables['成分依据'] = components
     tables['网站资料来源'] = sources
-    return finish(root,'跟踪_'+as_of,tables,'独立重读双回报，使用指定日收盘价。对冲误差=股票市值−指数市值；'
+    pair_file = Path(root)/'输入/纠错配对.csv'
+    if pair_file.is_file():
+        from .hedge_adjustments import correction_pairs
+        pair_digest = sha256(pair_file)
+        tables['纠错成交核对'] = correction_pairs(data,pair_file,as_of)
+        if pair_digest != sha256(pair_file):
+            raise ValueError('读取期间纠错配对文件已变化，请重新运行')
+        tables['来源文件'] = pd.concat([tables['来源文件'],pd.DataFrame([{
+            '类型':'纠错成交配对','源文件':pair_file.name,'SHA256':pair_digest}])],ignore_index=True)
+    front = {name:tables[name] for name in ('损益汇总','缺失指数收盘','未分配调整损益','纠错成交核对',
+                                            '汇总指数跟踪','逐股损益贡献') if name in tables and not tables[name].empty}
+    return finish(root,'跟踪_'+as_of,{**front,**tables},'独立重读双回报，使用指定日收盘价。对冲误差=股票市值−指数市值；'
         '绝对误差先在客户、指数、证券明细取绝对值再加总，bps以指数市值绝对值为分母；'
         '零指数市值的bps留空。成本按原回报金额移动加权平均，按日期及原回报行序处理；'
         '业务盈亏=正股对冲盈亏−客户指数盈亏，分别展示已实现、未实现及累计盈亏；'
@@ -338,7 +359,7 @@ def orders(root,as_of,index_code,input_type,value,*,currency='USD',side='买入'
 
 
 def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_web=False,bbg_host='localhost',bbg_port=8194,output_dir=''):
-    from .quota import calculate_quota,match_gams,load_quota_inventory,remaining_index_costs
+    from .quota import calculate_quota,match_gams,load_quota_inventory,remaining_index_costs,quota_overview
     from .fx import latest_usd_cny
     as_of = day(as_of if as_of is not None and str(as_of).strip() else datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d'))
     source = resolve(root,gams_file,'输入/GAMS/GAMS风控额度_'+as_of+'.xlsx')
@@ -363,8 +384,12 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     solactive = [code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='solactive']
     ccx = [code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='ccx']
     index_trades,inventory_sources=load_quota_inventory(root,as_of,list(loaded),report_dir=report_dir)
+    inventory_currency = currency_by_code(index_trades, '指数代码')
     parts = []
     for code,basket in loaded.items():
+        native_currency = basket['报价币种'].iloc[0]
+        if inventory_currency.get(code, native_currency) != native_currency:
+            raise ValueError(f'{code}库存回报币种与清单报价币种不一致，请核对后测算额度')
         b = basket.copy()
         b['彭博代码'] = b['证券代码']
         b['证券代码'] = b['证券代码'].str.split().str[0]
@@ -385,14 +410,22 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     components['每份参考价值USD']=components['清单股数']*components['调整后开盘参考价_USD']
     components['参考点位']=components.groupby('指数代码')['每份参考价值USD'].transform('sum')
     components['权重']=components['每份参考价值USD']/components['参考点位']
-    components['每份参考价值CNY'] = (components['清单股数']*components['调整后开盘参考价']
-                                      *components['人民币换算汇率'])
+    # 十进制原币参考价、股数和汇率直接计算，保证正好可做整数份时不会因浮点误差少一份。
+    components['每份参考价值CNY'] = [
+        Decimal(str(qty)) * Decimal(str(price)) * Decimal(str(rate))
+        for qty, price, rate in components[['清单股数','调整后开盘参考价','人民币换算汇率']].itertuples(index=False,name=None)
+    ]
     components['每份参考价值_原币']=components['清单股数']*components['调整后开盘参考价']
     inventory_costs=remaining_index_costs(index_trades,fx['rate'],**({'hkd_cny':hkd_cny} if use_hk else {}))
     occupied=inventory_costs.groupby('指数代码')['已占用成本CNY'].sum().to_dict()
+    inventory_issues = {}
+    if '额度核对提示' in inventory_sources:
+        issues = inventory_sources.dropna(subset=['额度核对提示'])
+        inventory_issues = issues.groupby('指数代码')['额度核对提示'].agg('；'.join).to_dict()
     table,checks = calculate_quota(components,fx['rate'],missing_policy,
         msci_indices=msci,solactive_indices=solactive,ccx_indices=ccx,
-        occupied_cny={code:occupied.get(code,Decimal(0)) for code in [*msci,*solactive,*ccx]})
+        occupied_cny={code:occupied.get(code,Decimal(0)) for code in [*msci,*solactive,*ccx]},
+        inventory_issues=inventory_issues)
     if use_hk:
         native=components.groupby('指数代码')['报价币种'].first()
         points=components.groupby('指数代码')['每份参考价值_原币'].sum()
@@ -408,7 +441,8 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     if '未映射原因' in sources:
         unmapped=sources.loc[sources['未映射原因'].notna(),unmapped_columns].copy()
     sources = pd.concat([sources,inventory_sources,pd.DataFrame([{'文件':source.name,'SHA256':sha256(source)}])],ignore_index=True)
-    return finish(root,'额度_'+as_of,{'额度汇总':table,'限制标的核对':checks,'成分额度明细':components,
+    overview = quota_overview(table,checks,components)
+    return finish(root,'额度_'+as_of,{'额度总览':overview,'额度汇总':table,'限制标的核对':checks,'成分额度明细':components,
         '库存成本占用':inventory_costs,'指数成交流水':index_trades,'过期指数剔除':exclusions,'未映射指数':unmapped,
         '非美元指数':pd.DataFrame(non_usd,columns=['指数代码','清单日期','报价币种','原因']),
         '汇率':pd.DataFrame(list(multi_fx.values()) if multi_fx else [fx]),'来源文件':sources},'美元及港元报价指数按成分证券代码及市场匹配GAMS；'
@@ -416,12 +450,12 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
         '最新清单距测算日超过7个自然日的指数自动剔除，明细列于过期指数剔除表。'
         '未知CCX证券代码仅隔离受影响的整个指数，列于未映射指数表，不输出其可用额度；其他资料校验错误仍停止。'
         '仅使用计算清单的每份股数和原币参考价格。每个指数独立测算完整篮子可新增份数，向下取整；'
-        '各指数额度共享GAMS，不能将不同指数上限同时用满。使用最新汇率，腾讯财经优先、Yahoo备用。'
+        '各指数额度共享GAMS，按完整篮子逐指数独立测算。纯美元篮子使用最新USD/CNY，含港元的历史测算使用指定日参考汇率，实际报价日期与来源见汇率页。'
         '每个MSCI指数独立上限15亿元人民币，每个Solactive或CCX指数独立上限30亿元人民币。'
         'CCX成分明细保留清单原始证券代码，采用本次USD/CNY及HKD/CNY计算人民币占用。'
         '可新增额度取GAMS篮子上限与max(指数上限−未平仓成本占用,0)的较小值，再向下取整份数。'
-        '指数库存直接累计截至测算日全部正式日间及隔夜回报，无需股票回报或先运行库存Notebook；成本按客户分别移动加权，'
-        '按原币成交金额计算，使用测算日对应汇率折算人民币，客户间多空成本取绝对值后加总，不互相抵销。'
+        '指数库存直接累计截至测算日全部正式日间及隔夜回报，按客户和指数先进先出核销原币成交本金，'
+        '将剩余本金的绝对值折算人民币后汇总。'
         '平仓释放成本而非减去卖出收入；GAMS本身为成分股剩余额度，不再扣一次股票库存。'
         '缺失处理='+missing_policy+'；负额度按0。',output_dir)
 

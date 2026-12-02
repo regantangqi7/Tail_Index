@@ -262,3 +262,22 @@ def build_holdings(reports):
     if reports.raw_checks is not None and not reports.raw_checks.empty:
         tables['原始明细核对']=reports.raw_checks.copy()
     return tables
+
+
+def inventory_overview(tables, cutoff):
+    """客户、指数粒度的未平仓库存，剩余名义本金沿用 FIFO 原币金额。"""
+    positions = tables['客户指数持仓']
+    current = positions.loc[positions['指数份数'].ne(0)].copy()
+    current['库存截止日'] = cutoff
+    current['方向'] = current['指数份数'].map(lambda qty: '多头' if qty > 0 else '空头')
+    current['币种'] = currencies(current)
+    principal = '剩余名义本金_原币' if '剩余名义本金_原币' in current else '剩余名义本金USD'
+    current['FIFO剩余名义本金_原币'] = current[principal]
+    basis = tables.get('理论清单依据')
+    dates = {}
+    if basis is not None and '理论清单日期' in basis:
+        dates = basis.dropna(subset=['理论清单日期']).set_index('指数代码')['理论清单日期'].to_dict()
+    current['理论清单日'] = current['指数代码'].map(dates)
+    columns = ['库存截止日','客户名称','指数代码','方向','指数份数','币种',
+               'FIFO剩余名义本金_原币','理论清单日']
+    return current[columns].sort_values(['客户名称','指数代码']).reset_index(drop=True)

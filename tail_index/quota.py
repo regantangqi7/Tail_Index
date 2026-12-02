@@ -14,6 +14,7 @@ CCX_CAP_CNY = Decimal('3000000000')
 
 def load_quota_inventory(root, as_of, codes, *, report_dir=''):
     from .reports import load_index_reports,execution_rows_for_day,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups,parse_index_remark
+    from .reports import match_basis, number
     folder=Path(report_dir or '输入/成交回报')
     if not folder.is_absolute(): folder=Path(root)/folder
     alias_path=Path(root)/'输入/客户映射.json'
@@ -30,6 +31,7 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
         detail_rows,other_days = execution_rows_for_day(path,date)
         day_trades = trades.loc[trades['日期'].eq(pd.Timestamp(date))]
         correction_codes = set()
+        spot_amounts = {}
         for n,row in detail_rows:
             code=str(row.get('备注') or '').strip().split('_',1)[0].strip().upper()
             if code not in codes: continue
@@ -46,6 +48,8 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
                 continue
             execution_dates(row,date,f'{path.name}!{n}')
             direction=str(row.get('委托方向')).strip()
+            key = (code, direction)
+            spot_amounts[key] = spot_amounts.get(key, Decimal(0)) + number(row.get('成交金额'), f'{path.name}!{n}/成交金额')
             registered = day_trades.loc[day_trades['指数代码'].eq(code)]
             if registered.empty:
                 raise ValueError(f'{date}/{code}原始明细有成交但正式回报尚未入库，请补充日间/隔夜回报')
@@ -62,6 +66,18 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
                 code,remark,_=parsed
                 batch_sides.setdefault((code,remark),set()).add(str(row.get('委托方向')).strip())
         correction_codes.update(code for (code,_),sides in batch_sides.items() if len(sides)>1)
+        for (code, direction), amount in spot_amounts.items():
+            if code in correction_codes:
+                continue
+            registered = day_trades.loc[day_trades['指数代码'].eq(code) & day_trades['买卖方向'].eq(direction)]
+            if len(registered) == 1:
+                swap = registered.iloc[0]
+                details = {'成交金额': swap['交易金额'], '数量': swap['交易份数'], '成交均价': swap['指数点位'], '币种': swap['币种']}
+                if not match_basis(amount, details, code, allow_hedge_variance=True):
+                    reason = f'{date} {direction}现货合计{amount:,.2f}、正式回报{swap["交易金额"]:,.2f} {swap["币种"]}'
+                    issue = {'业务日期': date, '指数代码': code, '类型': '额度库存金额核对', '额度核对提示': reason,
+                             '源文件': path.name, 'SHA256': digest, '对应正式回报': swap['源文件'], '对应源行': swap['源行']}
+                    sources = pd.concat([sources, pd.DataFrame([issue])], ignore_index=True)
         for code in sorted(correction_codes):
             matching_rows = [(n, row) for n, row in detail_rows
                              if str(row.get('备注') or '').strip().split('_',1)[0].strip().upper() == code]
@@ -151,7 +167,7 @@ def match_gams(components, raw):
     return left.merge(relevant[keys+['GAMS市场名称','理论可用']],on=keys,how='left',validate='many_to_one')
 
 def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices=(),
-                    solactive_indices=(), ccx_indices=(), occupied_cny=None):
+                    solactive_indices=(), ccx_indices=(), occupied_cny=None, inventory_issues=None):
     """按指数代码独立计算完整篮子上限，返回主表及GAMS、指数总上限核对。"""
     if not np.isfinite(usd_cny) or usd_cny <= 0:
         raise ValueError("USD/CNY必须为正的有限数")
@@ -197,7 +213,10 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
             raise ValueError(f"{index}额度包含无穷值")
         absent = group.loc[quotas.isna(), "证券代码"].tolist()
         status = "正常" if not absent else ("待核对：缺失额度" if missing_policy == "block" else "缺失额度按0")
-        if absent and missing_policy == "block":
+        issue = (inventory_issues or {}).get(index, '')
+        if issue:
+            status = '待核对：现货与正式回报金额'
+        if issue or (absent and missing_policy == "block"):
             units, cny, usd, upper, binding = pd.NA, np.nan, np.nan, np.nan, ""
             binding_quota = np.nan
         else:
@@ -216,10 +235,9 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
                 unit_values = [Decimal(str(w)) * point for w in weights]
             # 成分股i允许的份数 = 可新增额度i / 每份指数中该股的CNY占用。
             if '每份参考价值CNY' in group:
-                cny_values = pd.to_numeric(group['每份参考价值CNY'],errors='raise')
-                if not np.isfinite(cny_values).all() or (cny_values<=0).any():
+                unit_cny = [Decimal(str(value)) for value in group['每份参考价值CNY']]
+                if any(not value.is_finite() or value<=0 for value in unit_cny):
                     raise ValueError(f'{index}每份人民币占用无效')
-                unit_cny = [Decimal(str(v)) for v in cny_values]
             else:
                 unit_cny = [v*fx for v in unit_values]
             basket_cny = sum(unit_cny)
@@ -249,7 +267,7 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
         checks.append({"指数代码": index, "指数名称": name, "状态": status,
                        "未取整CNY上限": upper, "限制成分股": gams_binding, "该标的额度": gams_binding_quota,
                        '最终额度限制':binding,
-                       "缺失证券": "; ".join(absent), "参考点位": float(levels.iloc[0]),
+                       "缺失证券": "; ".join(absent), "库存核对提示": issue, "参考点位": float(levels.iloc[0]),
                        'GAMS篮子上限CNY':gams_upper,
                        'MSCI上限CNY':float(cap) if provider=='MSCI' else np.nan,
                        '已占用成本CNY':float(occupied) if occupied is not None else np.nan,
@@ -265,4 +283,33 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
                                 '指数上限CNY','指数剩余额度CNY']],
                         on='指数代码',validate='one_to_one')
     return result, checks
+
+
+def quota_overview(table, checks, components):
+    """逐指数展示完整篮子可新增额度；不同篮子共享GAMS，不计算跨指数合计。"""
+    metadata = components[['指数代码', '清单日期', '报价币种']].drop_duplicates()
+    data = table.merge(metadata, on='指数代码', validate='one_to_one').merge(
+        checks[['指数代码', '缺失证券', '未取整CNY上限', '库存核对提示']], on='指数代码', validate='one_to_one')
+    rows = []
+    for row in data.to_dict('records'):
+        units = row['最大可做份数']
+        reason = row['额度限制标的']
+        if row['库存核对提示']:
+            status = '待核对'
+            reason = row['库存核对提示']
+        elif row['缺失证券']:
+            status = '待核对' if pd.isna(units) else '缺失按零'
+            reason = 'GAMS缺失 ' + row['缺失证券']
+        elif units > 0:
+            status = '可新增'
+        elif row['未取整CNY上限'] > 0:
+            status = '不足一份'
+        else:
+            status = '额度为零'
+        rows.append({'指数代码': row['指数代码'], '状态': status,
+                     '可新增金额（CNY）': row['最大可做金额（CNY）'], '可新增份数': units,
+                     '指数币种': row['报价币种'], '限制因素': reason, '清单日期': row['清单日期']})
+    result = pd.DataFrame(rows)
+    result['可新增份数'] = result['可新增份数'].astype('Int64')
+    return result
 

@@ -64,6 +64,45 @@ class QuotaInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'库存|占用'):
             calculate_quota(data,7,msci_indices=['M1'])
 
+    def test_quota_overview_keeps_missing_separate_from_confirmed_zero(self):
+        from tail_index.quota import quota_overview
+        data=self.components()
+        data['理论可用']=[None,0,100]
+        data['清单日期']='20261201'
+        data['报价币种']='USD'
+        for policy in ('zero','block'):
+            table,checks=calculate_quota(data,7,policy)
+            overview=quota_overview(table,checks,data).set_index('指数代码')
+            self.assertEqual(overview.loc['M2','状态'],'额度为零')
+            self.assertEqual(overview.loc['S1','状态'],'不足一份')
+            self.assertIn('A',overview.loc['M1','限制因素'])
+            self.assertEqual(overview.loc['M1','状态'],'缺失按零' if policy=='zero' else '待核对')
+            self.assertEqual(pd.isna(overview.loc['M1','可新增份数']),policy=='block')
+
+    def test_currency_check_and_exact_integer_boundary_through_api(self):
+        basket=pd.DataFrame({'证券代码':['AAA UW Equity'],'清单股数':[0.1],
+                             '调整后开盘参考价':[0.5],'报价币种':['USD']})
+        basket.attrs.update({'清单日期':'20261201','指数名称':'M1','校验口径':{'供应商':'msci'}})
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/'GAMS.xlsx'
+            pd.DataFrame([{'证券代码':'AAA','市场名称':'纳斯达克','理论可用':35}]).to_excel(source,index=False)
+            with patch('tail_index.api.baskets',return_value=({'M1':basket},pd.DataFrame())), \
+                 patch('tail_index.quota.load_quota_inventory',return_value=(pd.DataFrame(),pd.DataFrame())), \
+                 patch('tail_index.fx.latest_usd_cny',return_value={'rate':7}):
+                result=api.quota(root,'20261201',gams_file=source,output_dir=tmp)
+            self.assertEqual(result.tables['额度汇总'].iloc[0]['最大可做份数'],100)
+            self.assertEqual(next(iter(result.tables)),'额度总览')
+            row=result.tables['额度总览'].iloc[0]
+            self.assertEqual(row['状态'],'可新增')
+            self.assertEqual(row['可新增金额（CNY）'],35)
+            trades=pd.DataFrame([{'指数代码':'M1','币种':'HKD'}])
+            with patch('tail_index.api.baskets',return_value=({'M1':basket},pd.DataFrame())), \
+                 patch('tail_index.quota.load_quota_inventory',return_value=(trades,pd.DataFrame())), \
+                 patch('tail_index.api.hk_rates',side_effect=AssertionError('币种校验应先于行情请求')):
+                with self.assertRaisesRegex(ValueError,'M1.*币种'):
+                    api.quota(root,'20261201',gams_file=source,output_dir=tmp)
+
     def test_remaining_cost_releases_fifo_principal_not_sale_proceeds_and_no_customer_offset(self):
         from tail_index.quota import remaining_index_costs
         trades=pd.DataFrame([
@@ -81,6 +120,23 @@ class QuotaInventoryTests(unittest.TestCase):
         data=api.reports(ROOT,'20261029')
         result=remaining_index_costs(data.index_trades,7)
         self.assertTrue(result['已占用成本CNY'].eq(0).all())
+
+    def test_partial_overnight_for_same_side_unlabeled_fills_blocks_quota(self):
+        from 测试.test_raw_inventory import RawInventoryTests
+        from tail_index.quota import load_quota_inventory
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            RawInventoryTests().fixtures(root,amounts=(100,1200),swaps=(('甲',100),))
+            trades, sources = load_quota_inventory(root,'20261102',['NU123'],report_dir=root)
+            self.assertEqual(trades['交易金额'].sum(),100)
+            issues = sources.dropna(subset=['额度核对提示']).set_index('指数代码')['额度核对提示'].to_dict()
+            self.assertIn('1,300.00',issues['NU123'])
+            data = self.components().replace({'M1':'NU123'})
+            table, checks = calculate_quota(data,7,inventory_issues=issues)
+            totals = table.set_index('指数代码')
+            self.assertTrue(pd.isna(totals.loc['NU123','最大可做金额（CNY）']))
+            self.assertGreater(totals.loc['M2','最大可做份数'],0)
+            self.assertEqual(checks.set_index('指数代码').loc['NU123','状态'],'待核对：现货与正式回报金额')
 
     def test_latest_overnight_is_used_without_paired_stock_report(self):
         with tempfile.TemporaryDirectory() as tmp,\

@@ -41,29 +41,46 @@ def write_workbook(path,tables):
     path.parent.mkdir(parents=True,exist_ok=True)
     book = Workbook()
     book.remove(book.active)
+    main_sheet = next(iter(tables),None)
+    business_report = main_sheet in {'库存总览','损益汇总','额度总览'}
     for name,frame in tables.items():
         sheet = book.create_sheet(name)
+        is_overview = business_report and name == main_sheet
+        if business_report:
+            sheet.sheet_properties.tabColor = '157064' if is_overview else 'A9B9C4'
+            if frame.empty and not is_overview:
+                sheet.sheet_state = 'hidden'
+            elif name in {'缺失指数收盘','账户库存差异','未映射指数','过期指数剔除'}:
+                sheet.sheet_properties.tabColor = 'C67B26'
+        if is_overview:
+            sheet.sheet_view.showGridLines = False
         sheet.append(list(frame.columns))
         for col in sheet[1]:
             col.fill = PatternFill('solid',fgColor='17365D')
             col.font = Font(color='FFFFFF',bold=True)
             col.alignment = Alignment(wrap_text=True,vertical='center')
         sheet.row_dimensions[1].height = 32
-        for record in frame.itertuples(index=False,name=None):
-            values = []
-            for value in record:
-                if value is None or (not isinstance(value,(list,dict)) and pd.isna(value)): value = None
+        for row,record in enumerate(frame.itertuples(index=False,name=None),2):
+            for col,value in enumerate(record,1):
+                if value is None or (not isinstance(value,(list,dict,tuple)) and pd.isna(value)): value = None
                 elif isinstance(value,Decimal): value = float(value)
                 elif isinstance(value,pd.Timestamp): value = value.to_pydatetime().replace(tzinfo=None)
                 elif isinstance(value,(dict,list,tuple)): value = json.dumps(value,ensure_ascii=False,default=str)
                 elif hasattr(value,'item'): value = value.item()
-                values.append(value)
-            sheet.append(values)
-            for cell in sheet[sheet.max_row]:
+                cell = sheet.cell(row,col,value)
                 # 回报中的文本仅为数据，不允许被Excel解释为公式。
                 if isinstance(cell.value,str): cell.data_type = 's'
                 elif isinstance(cell.value,(datetime,date)): cell.number_format = 'yyyy-mm-dd'
-                elif isinstance(cell.value,(int,float)): cell.number_format = '#,##0.############'
+                elif isinstance(cell.value,(int,float)):
+                    header = str(frame.columns[col-1])
+                    if is_overview and any(term in header for term in ('金额','本金','盈亏','额度CNY')):
+                        cell.number_format = '#,##0.00;[Red](#,##0.00);0.00'
+                    elif is_overview and ('份数' in header or '股数' in header):
+                        cell.number_format = '#,##0'
+                    else:
+                        cell.number_format = '#,##0.############'
+                if is_overview and row%2==0:
+                    cell.fill = PatternFill('solid',fgColor='EFF6F5')
         sheet.freeze_panes = 'A2'
         sheet.auto_filter.ref = sheet.dimensions
         for i,col in enumerate(frame.columns,1):
