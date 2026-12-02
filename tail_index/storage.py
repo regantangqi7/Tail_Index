@@ -42,7 +42,7 @@ def write_workbook(path,tables):
     book = Workbook()
     book.remove(book.active)
     main_sheet = next(iter(tables),None)
-    business_report = main_sheet in {'库存总览','损益汇总','额度总览'}
+    business_report = main_sheet in {'库存总览','损益汇总','业务盈利','收盘调仓','额度总览'}
     for name,frame in tables.items():
         sheet = book.create_sheet(name)
         is_overview = business_report and name == main_sheet

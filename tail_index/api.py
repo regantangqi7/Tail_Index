@@ -1,4 +1,4 @@
-"""六个独立业务入口。Notebook仅负责参数和展示，不相互执行。"""
+"""独立业务入口。Notebook负责参数和展示。"""
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -14,6 +14,7 @@ import pandas as pd
 from .reports import load_reports,stock_rows,sha256,day
 from .holdings import build_holdings
 from .storage import write_workbook,atomic_json
+from .rebalance_workflow import run as closing_rebalance
 
 
 @dataclass
@@ -184,7 +185,7 @@ def hk_rates(root,as_of=None):
 
 
 def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
-             index_close_file='',stock_close_file='',quote_source='tencent',bbg_host='localhost',bbg_port=8194,output_dir=''):
+             index_close_file='',stock_close_file='',dividend_file='',quote_source='tencent',bbg_host='localhost',bbg_port=8194,output_dir=''):
     from .tracking import value_and_track
     from .market import closing_prices
     as_of = day(required(as_of,'跟踪估值日 AS_OF'))
@@ -231,6 +232,9 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
     fx = hk_rates(root,as_of) if use_hk else {}
     tables = value_and_track(data,components,iq,sq,as_of,**({'fx_to_usd':{'HKD':fx['HKD/USD']['rate']}} if use_hk else {}))
     if fx: tables['估值汇率']=pd.DataFrame(list(fx.values()))
+    from .dividend_reporting import add_dividends
+    add_dividends(root,tables,data,as_of,custom=dividend_file,
+                  fx={'HKD':fx['HKD/USD']['rate']} if use_hk else {})
     missing_indices=sorted(set(codes)-set(iq['指数代码']))
     unavailable=iq.attrs.get('未取到点位原因',{})
     tables['缺失指数收盘']=pd.DataFrame([{'指数代码':code,'估值日':as_of,
@@ -257,7 +261,7 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
             raise ValueError('读取期间纠错配对文件已变化，请重新运行')
         tables['来源文件'] = pd.concat([tables['来源文件'],pd.DataFrame([{
             '类型':'纠错成交配对','源文件':pair_file.name,'SHA256':pair_digest}])],ignore_index=True)
-    front = {name:tables[name] for name in ('损益汇总','缺失指数收盘','未分配调整损益','纠错成交核对',
+    front = {name:tables[name] for name in ('业务盈利','损益汇总','正股股息明细','缺失指数收盘','未分配调整损益','纠错成交核对',
                                             '汇总指数跟踪','逐股损益贡献') if name in tables and not tables[name].empty}
     return finish(root,'跟踪_'+as_of,{**front,**tables},'独立重读双回报，使用指定日收盘价。对冲误差=股票市值−指数市值；'
         '绝对误差先在客户、指数、证券明细取绝对值再加总，bps以指数市值绝对值为分母；'
@@ -265,7 +269,8 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
         '业务盈亏=正股对冲盈亏−客户指数盈亏，分别展示已实现、未实现及累计盈亏；'
         '已平仓历史继续保留。独立对冲调整及组合迁移按实际成交单列未分配损益，并在业务损益总览合计；'
         '客户/指数表仍仅含已归属成交，不把调整损益重复加到每个指数。迁移两边股数必须配平，净价差按实际金额计算。'
-        '仅含交易价差，不含手续费、融资、分红及未提供的公司行动。',output_dir)
+        '首页把已登记的正股毛股息计入税费前业务盈利；损益汇总和客户归属明细沿用交易价差。'
+        '没有券商流水的股息按公告估算，未扣预扣税、手续费及融资借券费用。',output_dir)
 
 
 def require_usd_basket(code,basket):

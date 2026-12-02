@@ -51,9 +51,10 @@ class NotebookTests(unittest.TestCase):
         self.assertIn('190.00 USD',text)
         self.assertIn('250.00 USD',text)
 
-    def test_six_entries_have_parameters_first_and_identical_structure(self):
+    def test_entries_have_parameters_first_and_identical_structure(self):
         books = sorted(ROOT.glob('*.ipynb'))
-        self.assertEqual(len(books),6)
+        from tail_index.notebooks import SPECS
+        self.assertEqual([book.stem for book in books],[spec[0] for spec in SPECS])
         structures = []
         from tail_index.notebooks import BOOTSTRAP
         for path in books:

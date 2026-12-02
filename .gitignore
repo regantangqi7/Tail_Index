@@ -13,6 +13,8 @@ __pycache__/
 *.xlsx
 *.xls
 *.csv
+!tail_index/data/dividend_events.csv
+!tail_index/data/dividend_fx.csv
 *.zip
 *.log
 

@@ -36,6 +36,25 @@ class Session:
 
 
 class WebsiteTests(unittest.TestCase):
+    def test_recent_optional_rebalance_text_and_unreadable_notice(self):
+        s=Session()
+        def add_notice(code, date, raw):
+            folder='MSCI/AugmentedData/txt/指数成分股调整预警/'+date
+            item,_=source(folder,f'{code}_成分股调整预警_{date}.txt')
+            item.update(date=date,size=len(raw))
+            s.directory['files'].append(item)
+            s.files[item['path']]=raw
+            return item
+        valid=add_notice('A','20261023','指数预告'.encode())
+        invalid=add_notice('BAD','20261023',b'<HTML>login required</HTML>')
+        old=add_notice('OLD','20260912',b'old notice')
+        with tempfile.TemporaryDirectory() as folder:
+            snap=update_website('20261026',folder,session=s)
+            self.assertEqual(snap.read(valid),'指数预告'.encode())
+            self.assertNotIn(invalid['path'],snap.records)
+            self.assertNotIn(old['path'],s.downloads)
+            self.assertIn(invalid['path'],snap.manifest['notice_errors'])
+
     def test_portable_snapshot_retains_manual_provenance(self):
         with tempfile.TemporaryDirectory() as folder:
             saved = update_website('20261026',folder,session=Session())

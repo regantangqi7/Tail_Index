@@ -1,11 +1,13 @@
 """每个日期一个可校验ZIP资料缓存，业务入口可自行补取。"""
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 import warnings
@@ -147,6 +149,40 @@ def open_snapshot(data_dir,as_of):
     return snapshot
 
 
+def _recent_notices(directory, day):
+    cutoff = datetime.strptime(day,'%Y%m%d')
+    first = (cutoff-timedelta(days=7)).strftime('%Y%m%d')
+    last = (cutoff+timedelta(days=7)).strftime('%Y%m%d')
+    for item in directory['files']:
+        date = item.get('date') or ''
+        if not isinstance(date,str) or not re.fullmatch(r'\d{8}',date) or not first<=date<=last:
+            continue
+        if not re.fullmatch(r'(?:MSCI|Solactive|CCX)/AugmentedData/txt/指数成分股调整预警/'+date, item['dir']):
+            continue
+        if (re.fullmatch(r'[A-Z0-9]+_成分股调整预警_'+date+r'\.txt',item['name'])
+                and item['path']==item['dir']+'/'+item['name']):
+            yield item
+
+
+def _store_website_file(archive, session, site, folder, item, *, notice=False):
+    remote = item['path']
+    cache_path(folder,remote)
+    if notice and not 0<int(item['size'])<=65536:
+        raise ValueError('预警大小不在短文本范围内')
+    url = site+'/api/indexdata/file?'+urlencode({'path':remote,'download':1})
+    with session.open(url,timeout=12 if notice else 45) as response:
+        raw = response.read(65540) if notice else response.read()
+    validate_csv_size(raw,item['size'],remote)
+    payload=raw.removeprefix(b'\xef\xbb\xbf').strip()
+    if not payload or payload.lower().startswith((b'<html',b'<!doctype html')):
+        raise ValueError(f'网站返回空文件或HTML：{remote}')
+    if notice and any(ord(c)<32 and c not in '\r\n\t' for c in payload.decode('utf-8')):
+        raise ValueError('预警包含非文本控制字符')
+    archive.writestr(remote,raw)
+    return dict(path=remote,date=item['date'],directory_size=item['size'],bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest())
+
+
 def update_website(as_of,data_dir,*,session=None,site=SITE):
     day = date_key(as_of)
     session = session if session is not None else login_website(site)
@@ -161,19 +197,35 @@ def update_website(as_of,data_dir,*,session=None,site=SITE):
         records = []
         with ZipFile(temp,'w',ZIP_DEFLATED) as archive:
             for item in items:
+                records.append(_store_website_file(archive,session,site,folder,item))
+            notice_errors = {}
+            denied = set()
+            processed = set()
+            for item in _recent_notices(directory,day):
                 remote = item['path']
-                cache_path(folder,remote)
-                raw = session.open(site+'/api/indexdata/file?'+urlencode({'path':remote,'download':1}),timeout=45).read()
-                validate_csv_size(raw,item['size'],remote)
-                if not raw.strip() or raw.lstrip(b'\xef\xbb\xbf \r\n').lower().startswith((b'<html',b'<!doctype html')):
-                    raise ValueError(f'网站未返回CSV：{remote}')
-                archive.writestr(remote,raw)
-                records.append(dict(path=remote,date=item['date'],directory_size=item['size'],
-                                    bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest()))
+                category = (item['dir'].split('/')[0],item.get('hc'))
+                if remote in processed:
+                    continue
+                processed.add(remote)
+                if category in denied:
+                    notice_errors[remote] = '同类预警正文下载未获授权'
+                    continue
+                try:
+                    record = _store_website_file(archive,session,site,folder,item,notice=True)
+                except HTTPError as error:
+                    notice_errors[remote] = f'HTTP {error.code}'
+                    if error.code in (401,403):
+                        denied.add(category)
+                except (ValueError,OSError,TypeError,HTTPException) as error:
+                    notice_errors[remote] = str(error)
+                else:
+                    records.append(record)
             archive.writestr('indexdata_list.json',raw_directory)
             manifest = dict(schema_version=1,as_of=day,site=site,
                 fetched_at=datetime.now(ZoneInfo('Asia/Taipei')).isoformat(),
                 directory_sha256=hashlib.sha256(raw_directory).hexdigest(),files=records)
+            if notice_errors:
+                manifest['notice_errors'] = notice_errors
             archive.writestr('manifest.json',json.dumps(manifest,ensure_ascii=False,indent=2))
         verified = WebsiteSnapshot(temp,day)
         for item in items: verified.read(item)

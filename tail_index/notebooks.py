@@ -32,16 +32,17 @@ ADJUSTMENT_PORTFOLIO = "600180"
 ADJUSTMENT_PRICE_TYPE = "MOC"    # MOC / 市价
 ''',
      'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR, adjustment_as_of=ADJUSTMENT_AS_OF, position_file=POSITION_FILE, export_adjustment_import=EXPORT_ADJUSTMENT_IMPORT, adjustment_portfolio=ADJUSTMENT_PORTFOLIO, adjustment_price_type=ADJUSTMENT_PRICE_TYPE)'),
-    ('02_持仓跟踪', '在首个参数格填写已收盘的估值日。首页展示实际正股、公司方向的客户指数和合计损益。独立调整贡献可在「未分配调整损益」追溯到成交现金流及剩余市值。',
+    ('02_持仓跟踪', '在首个参数格填写已收盘的估值日。首页展示含应计股息的业务盈利，并列出独立对冲调整、组合迁移及交易价差。逐笔股息见「正股股息明细」。',
 '''AS_OF = ""                     # 必填，例如 "20261201"，按该日收盘估值
 REPORT_DIR = "输入/成交回报"
 INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、币种、价格日期、来源（美元旧表兼容）
 STOCK_CLOSE_FILE = ""           # 可选CSV：证券代码、收盘价_原币、币种、价格日期、来源（美元旧表兼容）
+DIVIDEND_FILE = ""              # 可选股息公告CSV，与内置公告及 输入/股息事件.csv 合并
 REFRESH_WEB = False             # False优先使用该日网站资料缓存；缺少则自动下载
 REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；缺少美股/港股价格则向腾讯补取
 OUTPUT_DIR = "输出"
 ''',
-     'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, stock_close_file=STOCK_CLOSE_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, output_dir=OUTPUT_DIR)'),
+     'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, stock_close_file=STOCK_CLOSE_FILE, dividend_file=DIVIDEND_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, output_dir=OUTPUT_DIR)'),
     ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，港股按腾讯实际每手股数取整，再生成原生委托模板；CCX的.OO标的自动识别为粉单市场并核验行情。导入后备注填写指数代码_分笔号_客户名称，同批回补沿用原备注。',
 '''AS_OF = "20261026"             # 清单选择日；请改为本次业务所需日期
 INDEX_CODE = ""                # 必填，例如 NU119053
@@ -80,6 +81,26 @@ REFRESH_WEB = False             # 清单缺少时自动下载；True明确刷新
 OUTPUT_DIR = "输出"
 ''',
      'api.daily_inverse(ROOT, REPORT_FILE, report_currency=REPORT_CURRENCY, report_fx_to_usd=REPORT_FX_TO_USD, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
+    ('07_收盘调仓', '在 MOC 截止前查看指数变更。动态审核表给出预计数量；正式通知给出可核对的变更股数。收盘日和截止时间请按供应商实施安排及当天券商要求填写。',
+'''TRADE_DATE = ""                 # 经确认的调仓收盘日 YYYYMMDD，按市场当地日期
+MARKET = "US"                   # US / HK
+CUTOFF_AT = ""                  # 实际券商截止时间，含时区，如 2026-11-30T15:45:00-05:00；半日市请提前
+REVIEW_FILE = ""                # 供应商动态审核XLSX或正式变更CSV；留空查看网站预警和近期股息
+RECEIVED_AT = None              # 确认收到该版本的时间，含UTC偏移
+DECISION_AT = None              # None实时；带时区的历史时点用于回放
+REFRESH_WEB = False             # 当天截止前可设True更新网站目录；历史回放使用留存快照
+REPORT_DIR = "输入/成交回报"
+UNITS_FILE = ""                 # 盘中净份数CSV：指数代码、指数份数、冻结时间；留空使用前日库存
+DIVIDEND_FILE = ""              # 可选补充股息公告CSV，查看本日及未来7日已知除息
+HK_LOTS = {}                    # 港股已核实每手股数，示例 {"00700": 100}
+EXPORT_IMPORT = False           # 在截止前生成已审核上市美股的MOC导入文件
+ALLOW_ESTIMATED = False         # True表示也采用该版动态预案的预计股数，须在正式清单发布后核对尾差
+POSITION_FILE = ""              # 当日目标组合的境外组合证券，导入时必填
+PORTFOLIO = "600180"
+ORDERS_CHECKED = False          # 已核对份数和仓位，确认本批由本组合承接，所有券商均无本批成交或挂单
+OUTPUT_DIR = "输出"
+''',
+     'api.closing_rebalance(ROOT, TRADE_DATE, CUTOFF_AT, market=MARKET, review_file=REVIEW_FILE, received_at=RECEIVED_AT, decision_at=DECISION_AT, refresh_web=REFRESH_WEB, report_dir=REPORT_DIR, units_file=UNITS_FILE, dividend_file=DIVIDEND_FILE, lots=HK_LOTS, export_import=EXPORT_IMPORT, allow_estimated=ALLOW_ESTIMATED, position_file=POSITION_FILE, portfolio=PORTFOLIO, orders_checked=ORDERS_CHECKED, output_dir=OUTPUT_DIR)'),
 ]
 
 
@@ -91,7 +112,7 @@ def generate(root):
         book.metadata['kernelspec'] = {'display_name':'Tail_Index (.venv)','language':'python','name':'tail-index'}
         book.metadata['language_info'] = {'name':'python'}
         book.cells = [
-            nbformat.v4.new_markdown_cell(f'# {stem[3:]}\n\n{description}\n\n只修改下面的参数，再选择“运行全部”。六个入口可以独立使用，编号仅用于排列。'),
+            nbformat.v4.new_markdown_cell(f'# {stem[3:]}\n\n{description}\n\n只修改下面的参数，再选择“运行全部”。各入口可独立使用。'),
             nbformat.v4.new_markdown_cell('## 1. 输入参数\n\n日期示例为2026-10-26。请按当前业务修改；所有路径支持项目内相对路径或完整路径。'),
             nbformat.v4.new_code_cell(params,metadata={'tags':['parameters']}),
             nbformat.v4.new_markdown_cell('## 2. 载入工具\n\n保持此格原样，运行全部时自动完成。'),
@@ -124,10 +145,11 @@ def _show_files(result,root):
 def _show_daily_report(tables):
     from IPython.display import Markdown, display
     if '损益汇总' in tables:
+        _preview('含已登记股息的业务盈利（USD）',tables.get('业务盈利'),['项目','金额USD','说明'])
         summary = tables['损益汇总']
         if '口径' in summary:
             summary = summary[summary['口径'].isin(['业务合计','合计分项'])]
-        _preview('损益分解（USD）',summary,
+        _preview('交易价差损益分解（USD）',summary,
                  ['估值日','项目','已实现盈亏USD','未实现盈亏USD','累计盈亏USD','完整性'])
         missing = tables.get('缺失指数收盘')
         _preview('待补官方收盘点位，受影响的累计损益留空',missing,['指数代码','估值日','缺失原因'])
@@ -194,6 +216,11 @@ def _show_daily_report(tables):
 def show(result,root):
     import pandas as pd
     from IPython.display import display,Markdown
+    if '收盘调仓' in result.tables:
+        for name in ('收盘调仓','MOC调整汇总','近期股息提醒','变更预告','导入核对'):
+            _preview(name,result.tables.get(name))
+        _show_files(result,root)
+        return
     if any(name in result.tables for name in ('损益汇总','额度总览','调整导入说明')):
         display(Markdown('**处理完成**'))
         _show_daily_report(result.tables)

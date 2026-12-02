@@ -126,6 +126,7 @@ def normalize_msci_columns(frame):
     """仅兼容已核实的字段别名和空白；同名字段冲突必须停止。"""
     canonical='Effective Closing Number of Shares'
     aliases={canonical.casefold():canonical,'effective end day nb of shares':canonical,
+             'foreign exchange rate':'Foreign Exchange Rate','spot fx rate':'Foreign Exchange Rate',
              'index in usd [grs]':'Index in USD [gross]',
              'index divisor usd [grs]':'Index Divisor USD [gross]'}
     result=pd.DataFrame(index=frame.index)
