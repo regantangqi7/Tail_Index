@@ -6,6 +6,8 @@ import math
 import re
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from urllib.error import URLError
+from .network import https_context,certificate_error
 
 import pandas as pd
 
@@ -26,8 +28,13 @@ US_MARKETS = {
 
 def get_bytes(url):
     request = Request(url, headers={'User-Agent':'Mozilla/5.0'})
-    with urlopen(request, timeout=9) as response:
-        return response.read()
+    try:
+        with urlopen(request, timeout=9, context=https_context()) as response:
+            return response.read()
+    except URLError as error:
+        explained=certificate_error(url,error)
+        if explained is error: raise
+        raise explained from error
 
 
 def utc_now(now=None):

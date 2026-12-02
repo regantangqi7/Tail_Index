@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import urllib.parse
 import urllib.request
+from urllib.error import URLError
+from .network import https_context,certificate_error
 
 SITE = 'https://laofish.synology.me:2611'
 CORE_PROVIDERS = ('msci', 'solactive')
@@ -51,10 +53,16 @@ def website_password(*,prompt=True):
 def login_website(site=SITE,*,password=None):
     """登录后复用同一会话；不保存密码或登录凭证到业务文件。"""
     session = urllib.request.build_opener(
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+        urllib.request.HTTPSHandler(context=https_context()))
     body = urllib.parse.urlencode({'password': website_password() if password is None else password}).encode()
-    response = session.open(site + '/login', body, timeout=30)
-    response.read()
+    try:
+        response = session.open(site + '/login', body, timeout=30)
+        response.read()
+    except URLError as error:
+        explained=certificate_error(site,error)
+        if explained is error: raise
+        raise explained from error
     if '/login' in response.url:
         raise RuntimeError('指数网站登录失败，请检查INDEXDATA_PASSWORD。')
     return session
