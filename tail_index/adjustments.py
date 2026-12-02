@@ -43,6 +43,31 @@ def plan_adjustments(target,current,markets,*,require_market=True):
     return pd.DataFrame(summary),pd.DataFrame(orders,columns=ORDER_COLUMNS)
 
 
+def hk_lot_adjustment_orders(orders,lots):
+    """只处理实际下单层：港股整手向零取整，不改变精确理论及真实库存。"""
+    result=[];audit=[]
+    for _,row in orders.iterrows():
+        r=row.to_dict()
+        if GAMS_market_is_hk(r['交易市场']):
+            symbol=r['证券代码']
+            qty=int(integer(r['委托数量'],symbol+'调整数量'))
+            lot=int(integer(lots.get(symbol),symbol+'每手股数'))
+            if lot<=0: raise ValueError(f'{symbol}缺少有效每手股数')
+            export_qty=qty//lot*lot
+            audit.append({'证券代码':symbol,'委托方向':r['委托方向'],'沽空标识':r['沽空标识'],
+                '原建议股数':qty,'每手股数':lot,'实际导出股数':export_qty,'未导出零碎股数':qty-export_qty,
+                '说明':'整手向零取整，零碎股不重复或超量委托'})
+            if not export_qty: continue
+            r['委托数量']=export_qty;r['手数单位']=lot;r['交易市场']='港交所'
+        result.append(r)
+    return pd.DataFrame(result,columns=list(dict.fromkeys([*orders.columns,'手数单位']))),pd.DataFrame(audit)
+
+
+def GAMS_market_is_hk(market):
+    from .quota import GAMS_MARKETS
+    return GAMS_MARKETS.get(market)=='HK'
+
+
 def export_adjustment_template(orders,output_path,template_path,price_type='MOC'):
     """与交易清单相同的原九列模板；允许同文件不同证券买卖，保留辅助页和下拉。"""
     if price_type not in {'MOC','市价'}: raise ValueError('建议调整价格类型支持MOC或市价')
@@ -56,6 +81,10 @@ def export_adjustment_template(orders,output_path,template_path,price_type='MOC'
         if r['委托方向'] not in {'买入','卖出'} or r['沽空标识'] not in {'是','否'}: raise ValueError('方向或沽空标识无效')
         if r['委托方向']=='买入' and r['沽空标识']=='是': raise ValueError('买入不能标记沽空')
         if integer(r['委托数量'],'委托数量')<=0: raise ValueError('委托数量必须为正整数')
+        if GAMS_market_is_hk(r['交易市场']):
+            lot=integer(r.get('手数单位'),'港股每手股数')
+            if lot<=0 or integer(r['委托数量'],'委托数量')%lot:
+                raise ValueError(f'{r["证券代码"]}港股调整导出数量必须为整手')
     output_path=Path(output_path);output_path.parent.mkdir(parents=True,exist_ok=True)
     book=load_workbook(template_path)
     try:
@@ -113,6 +142,7 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
     if '市场组' in components:
         for _,c in components.iterrows(): groups.setdefault(c['证券代码'],set()).add(c['市场组'])
     otc_symbols = set(components.loc[components['清单交易市场'].eq('粉单市场'),'证券代码']) if '清单交易市场' in components else set()
+    hk_symbols=set(components.loc[components['市场组'].eq('HK'),'证券代码']) if '市场组' in components else set()
     stocks=tables['股票成交']
     if '交易市场' in stocks:
         for _,r in stocks.sort_values(['日期','源行'],kind='stable').iterrows():
@@ -125,12 +155,16 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
     # 已知粉单的旧回报可能仍记录为纳斯达克。仅兼容这个历史别名，
     # 其他交易所冲突必须核对，不能静默覆盖。不会改写原成交。
     def adjustment_market(ticker, market):
+        if ticker in hk_symbols:
+            if market is not None and GAMS_MARKETS.get(market)!='HK':
+                raise ValueError(f'{ticker}港股清单与成交/持仓市场{market}冲突')
+            return '港交所'
         if ticker not in otc_symbols:
             return market
         if market is not None and market not in {'粉单市场','Pink粉单市场','纳斯达克'}:
             raise ValueError(f'{ticker}清单粉单市场与成交/持仓市场{market}冲突，请核对')
         return '粉单市场'
-    for ticker in otc_symbols:
+    for ticker in otc_symbols|hk_symbols:
         markets[ticker]=adjustment_market(ticker, markets.get(ticker))
     current=tables['汇总股票持仓'].set_index('证券代码')['证券数量'].to_dict()
     summary,_=plan_adjustments(target,current,markets,require_market=False)
@@ -160,6 +194,7 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
         ticker=str(r['证券代码']).strip().upper()
         if re.fullmatch(r'\d+\.0',ticker): ticker=ticker[:-2]
         if market=='韩国交易所' and ticker.isdigit(): ticker=ticker.zfill(6)
+        if GAMS_MARKETS.get(market)=='HK' and ticker.isdigit(): ticker=ticker.zfill(5)
         if ticker not in scope: continue
         market_group=GAMS_MARKETS.get(market)
         if market_group is None or (ticker in groups and market_group not in groups[ticker]):

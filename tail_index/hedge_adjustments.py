@@ -19,7 +19,7 @@ def load_adjustments(files):
         tagged=[(n,r) for n,r in rows if str(r.get('备注') or '').strip() in TAGS]
         if not tagged: continue
         transformed=[(n,dict(r,备注='ADJUSTMENT_1')) for n,r in tagged]
-        frame,_=raw_execution_rows(path,date,['ADJUSTMENT'],source_rows=transformed)
+        frame,_=raw_execution_rows(path,date,['ADJUSTMENT'],currency='AUTO',source_rows=transformed)
         if frame.empty:continue
         originals={n:r for n,r in tagged}
         frame['备注']=[str(originals[n]['备注']).strip() for n in frame['源行']]
@@ -34,9 +34,17 @@ def load_adjustments(files):
 
 
 def adjustment_pnl(frame,prices):
-    """独立调整子账的损益贡献；与原正股子账相加即总现金流+总持仓市值。"""
-    from .holdings import moving_average_pnl
+    """独立调整子账的损益贡献；原币现金流及损益不得直接标成USD。"""
+    from .holdings import moving_average_pnl,currency_map,native_amounts
     keys=['调整类型','证券代码']
+    by_code=currency_map(frame,'证券代码')
+    explicit=set(by_code.values())-{'USD'}
+    if explicit:
+        parts=[]
+        for currency in dict.fromkeys(by_code.values()):
+            part=frame.loc[frame['证券代码'].map(by_code).eq(currency)].drop(columns=['币种'],errors='ignore')
+            parts.append(native_amounts(adjustment_pnl(part,prices),currency,explicit=True))
+        return pd.concat(parts,ignore_index=True)
     pnl=moving_average_pnl(frame,keys,'交易数量',prices)
     totals=[]
     for key,g in frame.groupby(keys,sort=False):

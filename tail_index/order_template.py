@@ -40,11 +40,19 @@ def resolve_order_identity(ticker, quote, allowed_markets=None, *, expected_mark
             raise ValueError(f'{ticker}对应市场“{market}”不在原模板允许列表内。')
 
     if quote.get('行情来源')=='腾讯财经':
-        from .tencent import us_market
-        symbol,market = us_market(ticker,quote.get('腾讯代码'))
+        from .tencent import equity_market
+        symbol,market = equity_market(ticker,quote.get('腾讯代码'))
         validate_market(market)
-        return {'证券代码':symbol,'交易市场':market,'行情来源':'腾讯财经','腾讯代码':quote['腾讯代码']}
-    match = re.fullmatch(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|PQ|KP) Equity',str(ticker))
+        result={'证券代码':symbol,'交易市场':market,'行情来源':'腾讯财经','腾讯代码':quote['腾讯代码']}
+        if market=='港交所':
+            if quote.get('CRNCY')!='HKD':
+                raise ValueError(f'{ticker}港股委托行情币种不是HKD')
+            lot=quote.get('手数单位')
+            if pd.isna(lot) or not float(lot).is_integer() or float(lot)<=0:
+                raise ValueError(f'{ticker}缺少有效港股每手股数')
+            result['手数单位']=int(lot)
+        return result
+    match = re.fullmatch(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|PQ|KP|HK) Equity',str(ticker))
     if not match:
         raise ValueError(f'尚未支持或需核对导入代码格式：{ticker}')
     mic = quote.get('ID_MIC_PRIM_EXCH')
@@ -64,6 +72,7 @@ def resolve_order_identity(ticker, quote, allowed_markets=None, *, expected_mark
         'OTCM':({'PQ','UV'},'粉单市场'),
         'OOTC':({'UV'},'粉单市场'),
         'XKRX':({'KP'},'韩国交易所'),
+        'XHKG':({'HK'},'港交所'),
     }
     if mic not in rules:
         raise ValueError(f'{ticker}主交易所{mic}/{primary}尚未获得模板市场映射，停止导出。')
@@ -77,6 +86,13 @@ def resolve_order_identity(ticker, quote, allowed_markets=None, *, expected_mark
     if match[2]!='US' and match[2]!=primary and not nasdaq_segment and not otc_segment:
         raise ValueError(f'清单代码{ticker}与彭博主交易所{primary}/{mic}冲突，请先核对。')
     validate_market(market)
-    return {'证券代码':match[1],'交易市场':market,
-            '彭博主交易所':primary,'主交易所MIC':mic}
+    result={'证券代码':match[1],'交易市场':market,'彭博主交易所':primary,'主交易所MIC':mic}
+    if market=='港交所':
+        if not re.fullmatch(r'\d{5}',match[1]) or quote.get('CRNCY')!='HKD':
+            raise ValueError(f'{ticker}港股证券代码或行情币种不符')
+        lot=quote.get('LOT_SIZE')
+        if pd.isna(lot) or not float(lot).is_integer() or float(lot)<=0:
+            raise ValueError(f'{ticker}缺少有效港股每手股数')
+        result['手数单位']=int(lot)
+    return result
 

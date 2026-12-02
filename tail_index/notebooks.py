@@ -21,7 +21,7 @@ from tail_index.notebooks import show
 '''
 
 SPECS = [
-    ('01_库存管理', '客户及指数成交取隔夜回报，实际股票取现货明细；新备注客户参与配对核验。FIFO列示剩余名义本金；异常净头寸提示核查，有本日缓存时显示理论股数及建议调整股数。',
+    ('01_库存管理', '客户及指数成交取日间/隔夜回报，实际股票取现货明细；新备注客户参与配对核验。USD/HKD原币FIFO列示剩余名义本金；仅提示当前未解决的净头寸偏差，有本日缓存时显示理论股数及建议调整股数。',
 '''AS_OF = None                   # 自动取最新成交日；历史截止日可填YYYYMMDD
 REPORT_DIR = "输入/成交回报"      # 现货委托明细与隔夜回报；保留完整历史
 OUTPUT_DIR = "输出"              # 同日期重跑替换同一份库存表
@@ -32,22 +32,22 @@ ADJUSTMENT_PORTFOLIO = "600180"
 ADJUSTMENT_PRICE_TYPE = "MOC"    # MOC / 市价
 ''',
      'api.inventory(ROOT, AS_OF, report_dir=REPORT_DIR, output_dir=OUTPUT_DIR, adjustment_as_of=ADJUSTMENT_AS_OF, position_file=POSITION_FILE, export_adjustment_import=EXPORT_ADJUSTMENT_IMPORT, adjustment_portfolio=ADJUSTMENT_PORTFOLIO, adjustment_price_type=ADJUSTMENT_PRICE_TYPE)'),
-    ('02_持仓跟踪', '按指定日收盘价跟踪；新备注客户与隔夜回报配对核验，原客户指数账保留，独立对冲调整及组合迁移真实成交单列未分配损益，并在业务损益总览合计；汇总股票持仓含独立调整，客户归属暂不改写。',
+    ('02_持仓跟踪', '按指定日收盘价跟踪；新备注客户与日间/隔夜回报配对核验，原客户指数账保留，独立对冲调整及组合迁移真实成交单列未分配损益，并在损益汇总、各币种损益和指数贡献分解；汇总股票持仓含独立调整，客户归属暂不改写。',
 '''AS_OF = "20261026"             # 收盘估值日；只接受该日价格
 REPORT_DIR = "输入/成交回报"
-INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、价格日期、来源
-STOCK_CLOSE_FILE = ""           # 可选CSV：证券代码、收盘价USD、价格日期、来源
+INDEX_CLOSE_FILE = ""           # 可选CSV：指数代码、收盘点位、币种、价格日期、来源（美元旧表兼容）
+STOCK_CLOSE_FILE = ""           # 可选CSV：证券代码、收盘价_原币、币种、价格日期、来源（美元旧表兼容）
 REFRESH_WEB = False             # False优先使用该日网站资料缓存；缺少则自动下载
-REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；缺少美股价格则向腾讯补取
+REFRESH_QUOTES = False          # False优先使用该日收盘行情缓存；缺少美股/港股价格则向腾讯补取
 OUTPUT_DIR = "输出"
 ''',
      'api.tracking(ROOT, AS_OF, report_dir=REPORT_DIR, index_close_file=INDEX_CLOSE_FILE, stock_close_file=STOCK_CLOSE_FILE, refresh_web=REFRESH_WEB, refresh_quotes=REFRESH_QUOTES, output_dir=OUTPUT_DIR)'),
-    ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，再生成原生委托模板；CCX的.OO标的自动识别为粉单市场并核验行情。导入后备注填写指数代码_分笔号_客户名称，同批回补沿用原备注。',
+    ('03_交易清单', '临时交易可直接使用；金额订单向下取整指数份数，港股按腾讯实际每手股数取整，再生成原生委托模板；CCX的.OO标的自动识别为粉单市场并核验行情。导入后备注填写指数代码_分笔号_客户名称，同批回补沿用原备注。',
 '''AS_OF = "20261026"             # 清单选择日；请改为本次业务所需日期
 INDEX_CODE = ""                # 必填，例如 NU119053
 INPUT_TYPE = "金额"            # 金额 / 份数（整数）
 VALUE = None                   # 必填：正的金额或整数份数；金额换算份数向下取整
-CURRENCY = "USD"               # USD / CNY
+CURRENCY = "AUTO"              # AUTO=指数原币 / USD / HKD / CNY
 SIDE = "买入"                  # 买入 / 卖出
 PRICE_TYPE = "MOC"             # MOC / 市价
 SHORT_SELL = "否"              # 是 / 否；买入不可设为是
@@ -56,10 +56,10 @@ REFRESH_WEB = False
 OUTPUT_DIR = "输出"
 ''',
      'api.orders(ROOT, AS_OF, INDEX_CODE, INPUT_TYPE, VALUE, currency=CURRENCY, side=SIDE, price_type=PRICE_TYPE, short_sell=SHORT_SELL, index_name=INDEX_NAME, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
-    ('04_额度测算', '逐股匹配GAMS。每个MSCI指数独立上限15亿元，Solactive或CCX独立上限30亿元，读取隔夜回报按FIFO扣减未平仓原始本金。',
+    ('04_额度测算', '逐股匹配GAMS。每个MSCI指数独立上限15亿元，Solactive或CCX独立上限30亿元，读取日间/隔夜回报按FIFO扣减未平仓原始本金，USD/HKD按对应日期汇率折人民币。',
 '''AS_OF = None                   # 自动使用台北当天；历史日可填YYYYMMDD
 GAMS_FILE = ""                 # 留空读取 输入/GAMS/GAMS风控额度_日期.xlsx
-REPORT_DIR = "输入/成交回报"      # 累计全部历史隔夜回报；不要求股票回报
+REPORT_DIR = "输入/成交回报"      # 累计全部历史日间/隔夜回报；不要求股票回报
 MISSING_POLICY = "zero"        # zero：缺失额度按0；block：该指数结果留空
 REFRESH_WEB = False
 OUTPUT_DIR = "输出"
@@ -74,8 +74,8 @@ OUTPUT_DIR = "输出"
      'api.reference(ROOT, AS_OF, INDEX_CODE, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
     ('06_成交反算', '支持境外现货委托明细：备注为指数代码_分笔号_客户名称，按客户分笔、客户指数汇总及全指数汇总反算，兼容旧备注和旧股票回报。',
 '''REPORT_FILE = "输入/成交回报/境外现货委托明细20261102.xlsx"  # 唯一必填：日期从文件名读取
-REPORT_CURRENCY = "USD"         # 回报成交金额币种：USD / KRW / CNY
-REPORT_FX_TO_USD = None          # USD无需填写；非USD填写1回报原币对应多少USD
+REPORT_CURRENCY = "AUTO"        # AUTO自动识别原币；旧回报可显式指定USD/HKD/KRW/CNY
+REPORT_FX_TO_USD = None          # 默认原币反算无需换汇；可选指定1非美元原币对应USD
 REFRESH_WEB = False             # 清单缺少时自动下载；True明确刷新
 OUTPUT_DIR = "输出"
 ''',
@@ -106,6 +106,33 @@ def show(result,root):
     import pandas as pd
     from IPython.display import display,Markdown,FileLink
     display(Markdown('**处理完成。** '+result.message))
+    shown=set()
+    tracking='损益汇总' in result.tables
+    inventory_or_tracking='调整导入说明' in result.tables or tracking or '客户指数跟踪' in result.tables
+    if tracking:
+        display(Markdown('## 损益分解（USD）——正股、客户指数反向及独立调整'))
+        display(result.tables['损益汇总'].style.format(precision=2,na_rep='—',escape='html'))
+        shown.add('损益汇总')
+        if '各币种损益' in result.tables:
+            display(Markdown('**各币种原币损益与折算**（不同原币不得直接加总）'))
+            display(result.tables['各币种损益'].style.format(precision=2,na_rep='—',escape='html'))
+            shown.add('各币种损益')
+        by_index=result.tables.get('汇总指数跟踪')
+        if by_index is not None and not by_index.empty and '业务累计盈亏USD' in by_index:
+            cols=[c for c in ('指数代码','指数名称','指数份数','币种','业务累计盈亏USD',
+                '业务已实现盈亏USD','业务未实现盈亏USD','正股累计盈亏USD','指数累计盈亏USD','持仓状态') if c in by_index]
+            ranked=by_index[cols].sort_values('业务累计盈亏USD',na_position='last')
+            display(Markdown('**逐指数损益贡献（亏损优先）**：客户指数盈亏为客户方向，业务贡献=正股盈亏−客户指数盈亏；独立调整另列。'))
+            display(ranked.style.format(precision=2,na_rep='—',escape='html'))
+            shown.add('汇总指数跟踪')
+        by_stock=result.tables.get('逐股损益贡献')
+        if by_stock is not None and not by_stock.empty:
+            cols=[c for c in ('证券代码','币种','股票合计累计盈亏USD','已归属股票累计盈亏USD',
+                              '独立对冲调整累计盈亏USD','组合迁移累计盈亏USD',
+                              '股票合计已实现盈亏USD','股票合计未实现盈亏USD') if c in by_stock]
+            display(Markdown('**逐股损益贡献（亏损优先，前15项）**：已归属正股与独立调整合并，完整结果见Excel。'))
+            display(by_stock[cols].head(15).style.format(precision=2,na_rep='—',escape='html'))
+            shown.add('逐股损益贡献')
     missing_indices=result.tables.get('缺失指数收盘')
     if missing_indices is not None and not missing_indices.empty:
         display(Markdown('**部分指数缺少官方收盘点位。** 指数估值及相关盈亏留空。正股估值、已实现盈亏及持仓数量照常显示。'))
@@ -115,7 +142,7 @@ def show(result,root):
         display(Markdown('**以下指数未完成额度测算。** 成分代码尚未映射，整个指数未生成可用额度；请核对后补充明确映射。其他指数的结果可查看额度汇总。'))
         display(unmapped.style.format(na_rep='—',escape='html'))
     reconciliation=result.tables.get('双回报核对')
-    if reconciliation is not None and '匹配依据' in reconciliation:
+    if not inventory_or_tracking and reconciliation is not None and '匹配依据' in reconciliation:
         variance=reconciliation.loc[reconciliation['匹配依据'].str.contains('对冲份数差异',na=False)]
         if not variance.empty:
             display(Markdown('**请核查指数份数与对冲差异。** 指数按隔夜回报入库，股票保留全部真实成交。'
@@ -152,6 +179,8 @@ def show(result,root):
         table = result.tables.get(name)
         if table is not None and not table.empty:
             if name=='对冲检查':
+                if inventory_or_tracking:
+                    continue  # 历史成交核查仍完整保存在Excel，不能当成今天的风险提示。
                 display(Markdown('**历史成交核查**：以下为发生时的原始买卖记录，不代表当前仍有对应缺口；当前调仓数量只看上方业务汇总或账户建议。'))
                 display(table.style.format(precision=6,na_rep='—',escape='html'))
                 continue
@@ -166,10 +195,11 @@ def show(result,root):
             f'对应指数名义金额：{summary["整数份数对应金额_USD"]:,.2f} USD；'
             f'原输入折算金额：{summary["目标金额_USD"]:,.2f} USD。'
             '股票取整后的预计委托金额及差额见下方核对表。'))
-        if '定份参考点位_KRW' in summary:
-            display(Markdown(f'**韩元参考点位：{summary["定份参考点位_KRW"]:,.4f} KRW**\n\n'
-                f'整数份数对应金额：{summary["整数份数对应金额_KRW"]:,.2f} KRW；'
-                f'预计股票委托金额：{summary["预计委托金额_KRW"]:,.2f} KRW。'))
+        for native in ('HKD','KRW'):
+            if f'定份参考点位_{native}' in summary:
+                display(Markdown(f'**原币参考点位：{summary[f"定份参考点位_{native}"]:,.4f} {native}**\n\n'
+                    f'整数份数对应金额：{summary[f"整数份数对应金额_{native}"]:,.2f} {native}；'
+                    f'预计股票委托金额：{summary[f"预计委托金额_{native}"]:,.2f} {native}。'))
     if '反算结果' in result.tables:
         summary = result.tables['反算结果'].iloc[0]
         if pd.isna(summary['成交点位_USD']):
@@ -189,8 +219,11 @@ def show(result,root):
         try: label = str(Path(path).relative_to(root))
         except ValueError: label = str(path)
         display(FileLink(label.replace('\\','/'),result_html_prefix='文件：',result_html_suffix='<br>'))
+    if inventory_or_tracking:
+        display(Markdown('历史交错成交与双回报差额完整保留在输出文件的核对表，不再作为当前调仓警告重复展示。'))
     preview_count = 3 if "客户指数汇总" in result.tables else 2
-    for name,table in list(result.tables.items())[:preview_count]:
+    preview=[(n,t) for n,t in result.tables.items() if n not in shown and (not tracking or n not in {'业务损益总览','对冲检查','双回报核对'})]
+    for name,table in preview[:preview_count]:
         display(Markdown(f'**{name}**（共 {len(table)} 行，预览前 10 行；完整内容见输出文件）'))
         display(table.head(10).style.format(precision=6,na_rep='—',escape='html'))
 

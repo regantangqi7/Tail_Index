@@ -1,10 +1,10 @@
 """指定日收盘估值及逐客户、指数、证券的对冲偏差。"""
 import numpy as np
 import pandas as pd
-from .holdings import build_holdings,moving_average_pnl
+from .holdings import build_holdings,moving_average_pnl,report_currency_maps,native_amounts,currencies
 
 
-def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
+def _value_and_track_native(reports,components,index_quotes,stock_quotes,as_of):
     from .hedge import position_checks
     holdings = build_holdings(reports)
     principal_fields = ['FIFO剩余成本USD','剩余名义本金USD']
@@ -53,10 +53,16 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
                          index_quotes.dropna(subset=['参考点位']).set_index('指数代码')['参考点位'].to_dict(),allow_missing_marks=True)
     sp=moving_average_pnl(reports.stock_trades,keys,'交易数量',prices.to_dict())
     fields=['剩余成本USD','已实现盈亏USD','未实现盈亏USD','累计盈亏USD']
-    detail=detail.merge(sp.rename(columns={f:'正股'+f for f in fields}),on=keys,how='left')
-    stock_totals=sp.groupby(['客户名称','指数代码'],sort=False,as_index=False)[fields].sum()
+    detail=detail.merge(sp.rename(columns={f:'正股'+f for f in fields}),on=keys,how='left',indicator='_stock_history')
+    # A component never traded has zero realized and unrealized P&L, distinct from unavailable marks.
+    detail.loc[detail['_stock_history'].eq('left_only'),['正股'+f for f in fields]]=0
+    detail=detail.drop(columns=['_stock_history'])
+    stock_totals=sp.groupby(['客户名称','指数代码'],sort=False,as_index=False)[fields].sum(min_count=1)
     clients=clients.merge(ip.rename(columns={f:'指数'+f for f in fields}),on=['客户名称','指数代码'],how='left')
-    clients=clients.merge(stock_totals.rename(columns={f:'正股'+f for f in fields}),on=['客户名称','指数代码'],how='left')
+    clients=clients.merge(stock_totals.rename(columns={f:'正股'+f for f in fields}),on=['客户名称','指数代码'],how='left',
+                          indicator='_stock_history')
+    clients.loc[clients['_stock_history'].eq('left_only'),['正股'+f for f in fields]]=0
+    clients=clients.drop(columns=['_stock_history'])
     pnl_fields=['指数'+f for f in fields]+['正股'+f for f in fields]
     for name in ('已实现盈亏USD','未实现盈亏USD','累计盈亏USD'):
         clients['业务'+name]=clients['正股'+name]-clients['指数'+name]
@@ -95,12 +101,6 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
         result['建议调整汇总']=summary
         current_checks(result,summary,raw_target)
         overlay=adjustment_pnl(adjustments,prices.to_dict())
-        base=None if missing_codes else sum((Decimal(str(v)) for v in clients['业务累计盈亏USD']),Decimal(0))
-        extra=overlay['累计盈亏USD'].sum()
-        overview=pd.DataFrame([{'估值日':pd.Timestamp(str(as_of)),
-            '客户已归属业务累计盈亏USD':base,'未分配调整累计盈亏USD':extra,
-            '调整后业务累计盈亏USD':base+extra if base is not None else None,
-            '归属口径':'独立调整未分配客户/指数；子账盈亏单列，不重写客户指数结算价'}])
         adjusted=holdings['汇总股票持仓'][['证券代码','证券数量']].copy()
         theory=expected.groupby('证券代码',as_index=False)['理论证券数量'].sum()
         adjusted=adjusted.merge(theory,on='证券代码',how='outer',validate='one_to_one')
@@ -110,6 +110,219 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of):
         adjusted['调整后股票市值USD']=[Decimal(str(q))*Decimal(str(prices[t])) if q else Decimal(0)
                                      for t,q in zip(adjusted['证券代码'],adjusted['证券数量'])]
         adjusted=adjusted.merge(summary[['证券代码','理论取整股数','建议方向','建议调整股数']],on='证券代码',how='left',validate='one_to_one')
-        result={'业务损益总览':overview,**result,'未分配调整损益':overlay,
-                '调整后逐股持仓':adjusted,'独立调整成交':adjustments.copy()}
+        result.update({'未分配调整损益':overlay,
+                       '调整后逐股持仓':adjusted,'独立调整成交':adjustments.copy()})
     return result
+
+def _strict_sum(values):
+    """An unavailable mark must stay unavailable at every rollup, rather than becoming zero."""
+    from decimal import Decimal
+    entries=list(values)
+    if any(pd.isna(v) for v in entries): return None
+    return sum((Decimal(str(v)) for v in entries),Decimal(0))
+
+
+def _pnl_breakdown(native_tables):
+    from decimal import Decimal
+    clients=native_tables.get('客户指数跟踪',pd.DataFrame())
+    overlay=native_tables.get('未分配调整损益',pd.DataFrame())
+    fields=['已实现盈亏USD','未实现盈亏USD','累计盈亏USD']
+    def leg(frame,prefix=''):
+        if frame.empty: return dict.fromkeys(fields,Decimal(0))
+        return {f:_strict_sum(frame[prefix+f]) for f in fields}
+    stock=leg(clients,'正股')
+    index={f:(-v if v is not None else None) for f,v in leg(clients,'指数').items()}
+    def add(*parts):
+        return {f:_strict_sum(p[f] for p in parts) for f in fields}
+    assigned=add(stock,index)
+    adjustments=leg(overlay.loc[overlay['调整类型'].eq('对冲调整')] if not overlay.empty else overlay)
+    migration=leg(overlay.loc[overlay['调整类型'].eq('组合迁移')] if not overlay.empty else overlay)
+    if not overlay.empty and not overlay['调整类型'].isin(['对冲调整','组合迁移']).all():
+        raise ValueError('独立调整包含未知类型，无法完整解释业务损益')
+    extra=add(adjustments,migration)
+    return pd.DataFrame([
+        {'项目':'正股对冲','说明':'已归属股票成交，按正股买卖方向计算',**stock},
+        {'项目':'客户指数（公司反向）','说明':'客户指数盈亏取相反数，即公司承担的指数结算损益',**index},
+        {'项目':'已归属业务小计','说明':'正股对冲加公司指数损益；不含独立调整',**assigned},
+        {'项目':'独立对冲调整','说明':'未分配客户/指数的真实对冲成交贡献',**adjustments},
+        {'项目':'组合迁移','说明':'跨券商配平及实际成交价差贡献',**migration},
+        {'项目':'未分配调整小计','说明':'对冲调整与组合迁移合计',**extra},
+        {'项目':'业务合计','说明':'已归属业务小计加未分配调整，不含费用、融资、分红',**add(assigned,extra)},
+    ])
+
+
+def security_pnl_breakdown(tables):
+    """按证券归并不同客户/指数正股损益及独立调整；严格传播缺失值。"""
+    from decimal import Decimal
+    detail=tables.get('客户逐股偏差',pd.DataFrame())
+    overlay=tables.get('未分配调整损益',pd.DataFrame())
+    fields=('已实现盈亏USD','未实现盈亏USD','累计盈亏USD')
+    symbols=set(detail.get('证券代码',[]))|set(overlay.get('证券代码',[]))
+    rows=[]
+    for symbol in sorted(symbols):
+        d=detail.loc[detail['证券代码'].eq(symbol)] if not detail.empty else detail
+        a=overlay.loc[overlay['证券代码'].eq(symbol)] if not overlay.empty else overlay
+        currencies=set(d.get('币种',pd.Series(dtype=str)).dropna())|set(a.get('币种',pd.Series(dtype=str)).dropna())
+        if len(currencies)>1: raise ValueError(f'{symbol}逐股损益币种冲突')
+        row={'证券代码':symbol,'币种':next(iter(currencies),'USD')}
+        legs={'已归属股票':(d,'正股'),
+              '独立对冲调整':(a[a['调整类型'].eq('对冲调整')] if not a.empty else a,''),
+              '组合迁移':(a[a['调整类型'].eq('组合迁移')] if not a.empty else a,'')}
+        for f in fields:
+            for name,(frame,prefix) in legs.items():
+                row[name+f]=_strict_sum(frame[prefix+f]) if not frame.empty else Decimal(0)
+            row['股票合计'+f]=_strict_sum(row[name+f] for name in legs)
+        rows.append(row)
+    if not rows: return pd.DataFrame(columns=['证券代码','币种','股票合计累计盈亏USD'])
+    return pd.DataFrame(rows).sort_values('股票合计累计盈亏USD',na_position='last').reset_index(drop=True)
+
+
+def _with_pnl_overview(result,native_breakdowns,as_of):
+    """USD first page and separate native currency contributions; no duplicate adjustment P&L."""
+    native=pd.concat(native_breakdowns,ignore_index=True)
+    native.insert(0,'估值日',pd.Timestamp(str(as_of)))
+    fields=['已实现盈亏USD','未实现盈亏USD','累计盈亏USD']
+    rows=[]
+    for item,part in native.groupby('项目',sort=False):
+        rows.append({'项目':item,'说明':part.iloc[0]['说明'],
+                     **{field:_strict_sum(part[field]) for field in fields}})
+    summary=pd.DataFrame(rows)
+    summary.insert(0,'估值日',pd.Timestamp(str(as_of)))
+    summary['汇总币种']='USD'
+    summary['完整性']=summary[fields].isna().any(axis=1).map({True:'缺少估值，不作零处理',False:'完整'})
+    summary=summary[['估值日','项目',*fields,'汇总币种','完整性','说明']]
+    native['完整性']=native[fields].isna().any(axis=1).map({True:'缺少估值，不作零处理',False:'完整'})
+    native=native[['估值日','币种','项目',*[f.replace('USD','_原币') for f in fields],
+                   '换算汇率_USD每原币',*fields,'完整性','说明']]
+    indexed=summary.set_index('项目')
+    overview={'估值日':pd.Timestamp(str(as_of)),
+              '客户已归属业务累计盈亏USD':indexed.loc['已归属业务小计','累计盈亏USD'],
+              '未分配调整累计盈亏USD':indexed.loc['未分配调整小计','累计盈亏USD'],
+              '调整后业务累计盈亏USD':indexed.loc['业务合计','累计盈亏USD'],
+              '归属口径':'独立调整未分配客户/指数；公司指数损益按客户指数反向；原币汇总按估值日汇率折USD，不包含独立汇兑损益'}
+    for item,prefix in [('正股对冲','正股对冲'),('客户指数（公司反向）','公司指数'),
+                        ('业务合计','业务')]:
+        for f in fields: overview[prefix+f]=indexed.loc[item,f]
+    return {'损益汇总':summary,'各币种损益':native,'逐股损益贡献':security_pnl_breakdown(result),
+            '业务损益总览':pd.DataFrame([overview]),
+            **{k:v for k,v in result.items() if k!='业务损益总览'}}
+
+
+def _validate_native_quotes(frame,key,expected):
+    if frame[key].duplicated().any():
+        raise ValueError(f'{key}估值价格重复')
+    actual=frame.loc[frame[key].isin(expected)]
+    if '币种' not in actual:
+        if any(expected[k]!='USD' for k in actual[key]):
+            raise ValueError(f'{key}港元行情缺少币种，不能按美元估值')
+        return
+    for _,r in actual.iterrows():
+        if pd.isna(r['币种']) or str(r['币种']).strip().upper()!=expected[r[key]]:
+            raise ValueError(f'{r[key]}行情币种{r["币种"]}与持仓币种{expected[r[key]]}不一致')
+
+
+def _adjustment_only_native(adjustments,stock_quotes):
+    """A currency may have historical independent cash flows even if no index trades exist."""
+    from .hedge_adjustments import adjustment_pnl
+    prices=stock_quotes.set_index('证券代码')['当前价格'].to_dict()
+    return {'未分配调整损益':adjustment_pnl(adjustments,prices)}
+
+
+def value_and_track(reports,components,index_quotes,stock_quotes,as_of,*,fx_to_usd=None):
+    """Calculate each currency natively, then translate valuation-day values to USD.
+
+    Only homogeneous native-currency index baskets are supported. Raw fills, FIFO,
+    and moving-average accounting remain in the actual report currency.
+    """
+    from dataclasses import replace
+    from decimal import Decimal
+    index_ccy,stock_ccy=report_currency_maps(reports)
+    adjustments=getattr(reports,'adjustment_trades',None)
+    # A theoretical component can be missing from actual trades; it still has the index's currency.
+    for _,r in components.iterrows():
+        ccy=index_ccy.get(r['指数代码'])
+        if ccy is None: continue
+        stated=r.get('报价币种',ccy)
+        if pd.notna(stated) and stated!=ccy:
+            raise ValueError(f'{r["指数代码"]}/{r["证券代码"]}清单与成交币种不一致')
+        previous=stock_ccy.setdefault(r['证券代码'],ccy)
+        if previous!=ccy: raise ValueError(f'{r["证券代码"]}理论成分与持仓币种不一致')
+    _validate_native_quotes(index_quotes,'指数代码',index_ccy)
+    _validate_native_quotes(stock_quotes,'证券代码',stock_ccy)
+    all_ccy=set(index_ccy.values())|set(stock_ccy.values())
+    if all_ccy<={'USD'}:
+        result=_value_and_track_native(reports,components,index_quotes,stock_quotes,as_of)
+        native=native_amounts(_pnl_breakdown(result),'USD',fx_to_usd=Decimal(1),explicit=True)
+        return _with_pnl_overview(result,[native],as_of)
+    rates={'USD':Decimal(1)}
+    for ccy in sorted(all_ccy-{'USD'}):
+        try:
+            rate=Decimal(str((fx_to_usd or {}).get(ccy)))
+            if not rate.is_finite() or rate<=0: raise ValueError()
+        except (ArithmeticError,ValueError):
+            raise ValueError(f'缺少有效的估值日{ccy}兑USD汇率；不能将原币损益视为美元') from None
+        rates[ccy]=rate
+    collected={}
+    breakdown=[]
+    for ccy in sorted(all_ccy,key=lambda c: c!='USD'):
+        codes=[k for k,v in index_ccy.items() if v==ccy]
+        symbols=[k for k,v in stock_ccy.items() if v==ccy]
+        def strip(frame,key,selected):
+            if frame is None: return None
+            return frame.loc[frame[key].isin(selected)].drop(columns=['币种'],errors='ignore').copy()
+        native_adj=strip(adjustments,'证券代码',symbols) if adjustments is not None else None
+        native_index=strip(reports.index_trades,'指数代码',codes)
+        native_stock=strip(reports.stock_trades,'指数代码',codes)
+        native_sq=stock_quotes.loc[stock_quotes['证券代码'].isin(symbols)].copy()
+        if native_index.empty:
+            if native_adj is None or native_adj.empty: continue
+            tables=_adjustment_only_native(native_adj,native_sq)
+        else:
+            native_report=replace(reports,index_trades=native_index,stock_trades=native_stock,
+                                  adjustment_trades=native_adj)
+            tables=_value_and_track_native(native_report,components.loc[components['指数代码'].isin(codes)],
+                                           index_quotes.loc[index_quotes['指数代码'].isin(codes)],
+                                           native_sq,as_of)
+        breakdown.append(native_amounts(_pnl_breakdown(tables),ccy,fx_to_usd=rates[ccy],explicit=True))
+        for name,table in tables.items():
+            if name in {'双回报核对','来源文件','业务损益总览','独立调整成交'}: continue
+            converted=native_amounts(table,ccy,fx_to_usd=rates[ccy],explicit=True)
+            if adjustments is not None and not adjustments.empty:
+                if name in ('客户逐股偏差','客户归属核查'):
+                    converted=converted.rename(columns={'建议方向':'归属差异方向','建议调整股数':'归属差异股数'})
+                if name in ('客户指数跟踪','汇总指数跟踪'):
+                    converted['归属口径']='客户/指数原账，未分配独立调整；不据此生成交易'
+            collected.setdefault(name,[]).append(converted)
+    result={k:pd.concat(parts,ignore_index=True) for k,parts in collected.items()}
+    result['双回报核对']=reports.checks
+    result['来源文件']=reports.sources
+    if adjustments is not None and not adjustments.empty:
+        # Use aggregate actual securities, including independent adjustments, as current hedge check.
+        from .hedge import position_checks
+        from .adjustments import theoretical_positions,plan_adjustments,retain_allocation_checks,current_checks
+        h=build_holdings(reports)
+        result['对冲持仓检查']=position_checks(h['客户指数持仓'],h['客户指数股票持仓'],components)
+        retain_allocation_checks(result)
+        target,raw_target=theoretical_positions(h['客户指数持仓'],components)
+        current=h['汇总股票持仓'].set_index('证券代码')['证券数量'].to_dict()
+        summary,_=plan_adjustments(target,current,{},require_market=False)
+        summary['币种']=summary['证券代码'].map(stock_ccy)
+        result['建议调整汇总']=summary
+        current_checks(result,summary,raw_target)
+        combined=h['汇总股票持仓'][['证券代码','证券数量','币种']].copy()
+        theory=pd.DataFrame({'证券代码':list(raw_target),'理论证券数量':list(raw_target.values())})
+        combined=combined.merge(theory,on='证券代码',how='outer',validate='one_to_one')
+        combined[['证券数量','理论证券数量']]=combined[['证券数量','理论证券数量']].fillna(0)
+        combined['币种']=combined['证券代码'].map(stock_ccy)
+        combined['数量偏差']=combined['证券数量'].astype(float)-combined['理论证券数量'].astype(float)
+        combined['收盘价_原币']=combined['证券代码'].map(stock_quotes.set_index('证券代码')['当前价格'])
+        combined['换算汇率_USD每原币']=combined['币种'].map(rates)
+        combined['收盘价USD']=[Decimal(str(p))*r if pd.notna(p) else None
+                               for p,r in zip(combined['收盘价_原币'],combined['换算汇率_USD每原币'])]
+        combined['调整后股票市值_原币']=[Decimal(str(q))*Decimal(str(p)) if q else Decimal(0)
+                                          for q,p in zip(combined['证券数量'],combined['收盘价_原币'])]
+        combined['调整后股票市值USD']=[v*r for v,r in zip(combined['调整后股票市值_原币'],combined['换算汇率_USD每原币'])]
+        result['调整后逐股持仓']=combined.merge(summary[['证券代码','理论取整股数','建议方向','建议调整股数']],
+                                             on='证券代码',how='left',validate='one_to_one')
+        result['独立调整成交']=adjustments.copy()
+    return _with_pnl_overview(result,breakdown,as_of)

@@ -14,6 +14,13 @@ INDEX_COLUMNS = ['日期','客户名称','指数名称','指数代码','买卖�
 STOCK_COLUMNS = ['日期','客户名称','指数名称','指数代码','证券代码','买卖方向','交易数量','交易均价','交易金额','股票流水编号','指数流水编号']
 SWAP_REQUIRED={'代码','证券简称','交易方向','数量','成交均价','成交金额','交易对手'}
 RAW_REQUIRED={'业务日期','委托序号','委托类型','证券代码','交易市场','委托方向','委托数量','成交数量','成交金额','备注','币种'}
+DAY_SWAP_FIELDS={'证券代码':'代码','证券名称':'证券简称','交易方向':'交易方向','成交数量':'数量',
+                 '成交均价':'成交均价','成交金额':'成交金额','对手方':'交易对手'}
+NATIVE_CURRENCIES={'USD','HKD'}
+CURRENCY_FIELDS=('币种','成交币种','结算币种','货币','货币代码','Currency')
+DIRECTIONS={'买入':'买入','卖出':'卖出','买入开仓':'买入','卖出平仓':'卖出',
+            '买入平仓':'买入','卖出开仓':'卖出'}
+
 
 
 @dataclass
@@ -73,6 +80,92 @@ def rows(path, sheet=None, *, required_columns=None):
         book.close()
 
 
+def swap_file_kind(path):
+    """按正式工作表区分日间、隔夜，不把同日两个回报当成不同版本。"""
+    book=load_workbook(path,read_only=True,data_only=True)
+    try:
+        sessions={'互换':'隔夜成交回报','日间互换':'跨境收益互换成交回报'}
+        matches=[kind for kind,sheet in sessions.items() if sheet in book.sheetnames]
+        if len(matches)!=1:
+            raise ValueError(f'{path.name}缺少唯一正式日间/隔夜成交工作表')
+        if '隔夜' in path.stem and matches[0]!='互换':
+            raise ValueError(f'{path.name}文件名与日间/隔夜工作表不符')
+        return matches[0]
+    finally:
+        book.close()
+
+
+def swap_currency(row,label):
+    """无币种列时，按已确认日间港元、隔夜美元报表约定识别；显式列优先。"""
+    values={str(row[k]).strip().upper() for k in CURRENCY_FIELDS if row.get(k) is not None and str(row[k]).strip()}
+    aliases={'港币':'HKD','港元':'HKD','美元':'USD','美金':'USD'}
+    values={aliases.get(v,v) for v in values}
+    if len(values)>1: raise ValueError(f'{label}互换币种字段冲突')
+    currency=next(iter(values)) if values else ('HKD' if row.get('成交时段')=='日间' else 'USD')
+    if currency not in NATIVE_CURRENCIES: raise ValueError(f'{label}不支持互换币种{currency}')
+    return currency
+
+
+def swap_rows(path,kind):
+    session='日间' if kind=='日间互换' else '隔夜'
+    sheet='跨境收益互换成交回报' if session=='日间' else '隔夜成交回报'
+    required=set(DAY_SWAP_FIELDS) if session=='日间' else SWAP_REQUIRED
+    output=[]
+    for n,row in rows(path,sheet,required_columns=required):
+        normalized=dict(row)
+        if session=='日间': normalized.update({dst:row[src] for src,dst in DAY_SWAP_FIELDS.items()})
+        normalized.update(成交时段=session,源文件=path.name,源行=n)
+        output.append(((session,n),normalized))
+    return output
+
+
+def normalized_swaps(data):
+    """在选定指数行上审计币种和跨时段重复；真实同一会话分笔仍保留。"""
+    seen={};currencies={}
+    for _,row in data:
+        label=f'{row["源文件"]}!{row["源行"]}'
+        code=str(row['代码']).strip().upper().removesuffix(' INDEX')
+        row['币种']=swap_currency(row,label)
+        if code in currencies and currencies[code]!=row['币种']:
+            raise ValueError(f'{label}/{code}同一指数出现不同结算币种，请分开指数代码并核对回报')
+        currencies[code]=row['币种']
+        original=str(row['交易方向']).strip()
+        if original not in DIRECTIONS: raise ValueError(f'{label}未知互换交易方向：{original}')
+        row['原交易方向']=original;row['交易方向']=DIRECTIONS[original]
+        fingerprint=(code,row['交易方向'],str(row['交易对手'] or '').strip(),
+                     *(number(row[k],label+'/'+k) for k in ('数量','成交均价','成交金额')))
+        if fingerprint in seen and seen[fingerprint]!=row['成交时段']:
+            raise ValueError(f'{label}日间与隔夜存在完全相同指数成交，疑似重复回报；请核对')
+        seen[fingerprint]=row['成交时段']
+    return data
+
+
+def check_trade_currencies(trades):
+    if not trades.empty and '币种' in trades:
+        currencies=trades.groupby('指数代码')['币种'].nunique(dropna=False)
+        if currencies.gt(1).any():
+            raise ValueError(f'同一指数历史币种不一致，请核对回报：{currencies[currencies.gt(1)].index.tolist()}')
+    return trades
+
+
+def requested_currency(rows,label):
+    """旧测试/旧回报可无币种字段；新回报每个篮子必须同原币。"""
+    values=set(rows['币种'].astype(str)) if '币种' in rows else {'USD'}
+    if len(values)!=1: raise ValueError(f'{label}同批/同指数股票成交混合币种，不能直接配对金额')
+    return next(iter(values))
+
+
+def normalize_stock_ticker(value,market,currency=None):
+    ticker=str(value).strip().upper()
+    if market=='港交所' or currency=='HKD':
+        ticker=ticker.removesuffix('.0')
+        if not ticker.isdigit() or len(ticker)>5: raise ValueError(f'港股证券代码无效：{value}')
+        ticker=ticker.zfill(5)
+    elif market=='韩国交易所' and ticker.isdigit(): ticker=ticker.zfill(6)
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9./-]*',ticker): raise ValueError(f'证券代码格式错误：{value}')
+    return ticker
+
+
 def execution_rows_for_day(path, business_day):
     """跨日导出只处理文件名对应业务日；其他业务日原行显式留在核对表。"""
     records=rows(path,required_columns=RAW_REQUIRED)
@@ -124,17 +217,24 @@ def stock_rows(path, business_day, *, allow_empty=False, aliases=None):
         client = aliases.get(client,client)
         if hint and aliases.get(hint,hint)!=client:
             raise ValueError(f'{label}备注客户{hint}与客户名称{client}不一致')
-        ticker = str(row['证券代码']).strip().upper()
-        if not re.fullmatch(r'[A-Z0-9][A-Z0-9./-]*', ticker):
-            raise ValueError(f'{label}证券代码格式错误')
+        currency=swap_currency(row,label) if any(row.get(k) for k in CURRENCY_FIELDS) else 'USD'
+        market=str(row.get('交易市场') or '').strip()
+        if currency=='HKD' and market and market!='港交所':
+            raise ValueError(f'{label}港币成交与市场{market}不符')
+        if market=='港交所' and currency!='HKD':
+            raise ValueError(f'{label}港股旧格式回报必须填写HKD币种')
+        ticker=normalize_stock_ticker(row['证券代码'],market,currency)
         qty = number(row['成交数量'], label+'成交数量')
         if qty != qty.to_integral_value(): raise ValueError(f'{label}成交数量应为整数股')
         result.append(dict(日期=datetime.strptime(business_day,'%Y%m%d'),
             客户名称=client, 指数代码=code, 备注=remark,
             买卖方向=direction, 证券代码=ticker, 交易数量=qty,
-            交易金额=number(row['成交金额'],label+'成交金额'), 源文件=path.name, 源行=n))
+            交易金额=number(row['成交金额'],label+'成交金额'), 币种=currency,
+            交易市场=market or ('港交所' if currency=='HKD' else None),源文件=path.name, 源行=n))
     if not result and not allow_empty: raise ValueError(f'{path.name}没有成交，无成交日无需放入空回报')
-    return pd.DataFrame(result,columns=['日期','客户名称','指数代码','备注','买卖方向','证券代码','交易数量','交易金额','源文件','源行'])
+    columns=['日期','客户名称','指数代码','备注','买卖方向','证券代码','交易数量','交易金额','币种','源文件','源行']
+    if any(r.get('交易市场') for r in result): columns.append('交易市场')
+    return pd.DataFrame(result,columns=columns)
 
 
 def execution_dates(row, business_day, label):
@@ -212,17 +312,22 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD', *, sourc
         if not amount: raise ValueError(f'{label}有成交数量但成交金额为0')
         dates=execution_dates(row,business_day,label)
         record.update(dates)
-        if str(row['币种']).strip().upper()!=currency:
+        native=str(row['币种']).strip().upper()
+        market=str(row['交易市场']).strip()
+        if currency in {'AUTO',None}:
+            from .quota import GAMS_MARKETS
+            expected={'HK':'HKD','US':'USD'}.get(GAMS_MARKETS.get(market))
+            if native not in NATIVE_CURRENCIES or native!=expected:
+                raise ValueError(f'{label}交易市场{market}与成交币种{native}不符或暂不支持；当前原币支持USD/HKD')
+        elif native!=currency:
             raise ValueError(f'{label}成交币种{row["币种"]}与REPORT_CURRENCY={currency}不符；请按币种分别导出反算')
         direction=str(row['委托方向']).strip()
         if direction not in {'买入','卖出'}: raise ValueError(f'{label}未知方向：{direction}')
-        ticker=str(row['证券代码']).strip().upper()
-        if str(row['交易市场']).strip()=='韩国交易所' and ticker.isdigit(): ticker=ticker.zfill(6)
-        if not re.fullmatch(r'[A-Z0-9][A-Z0-9./-]*',ticker): raise ValueError(f'{label}证券代码格式错误')
+        ticker=normalize_stock_ticker(row['证券代码'],market,native)
         if qty>number(row['委托数量'],label+'委托数量'): raise ValueError(f'{label}成交数量超过委托数量')
         result.append({'日期':datetime.strptime(business_day,'%Y%m%d'),'指数代码':code,'备注':remark,'备注客户':hint,
             '买卖方向':direction,'证券代码':ticker,'交易数量':qty,'交易金额':amount,
-            '交易市场':str(row['交易市场']).strip(),'币种':currency,'委托序号':identifier,'源文件':path.name,'源行':n,
+            '交易市场':market,'币种':native,'委托序号':identifier,'源文件':path.name,'源行':n,
             **{k:row[k] for k in ('组合编号','组合名称','资金账号','通道机构名称') if k in row},**dates})
         audit.append({**record,'读取状态':'已采用：当日实际成交'})
     columns=['日期','指数代码','备注','买卖方向','证券代码','交易数量','交易金额','交易市场','币种','委托序号','源文件','源行']
@@ -244,7 +349,7 @@ def match_basis(stock_amount, row, label, *, allow_hedge_variance=False):
         return ''
     difference = stock_amount-number(row['成交金额'],label+'成交金额')
     if abs(difference)<=Decimal('.01'):
-        return '金额一致（差额不超过0.01 USD）'
+        return f'金额一致（差额不超过0.01 {row.get("币种","USD")}）'
     units = number(row['数量'],label+'数量')
     price = number(row['成交均价'],label+'成交均价')
     if units==units.to_integral_value() and -price/2-Decimal('.01')<=difference<price:
@@ -255,11 +360,16 @@ def match_basis(stock_amount, row, label, *, allow_hedge_variance=False):
         if (abs(implied-units)<=2 and abs(difference)/price<Decimal('2.5')
                 and abs(difference)<=number(row['成交金额'],label+'成交金额')*Decimal('.0005')):
             return '对冲份数差异匹配（唯一隔夜行；整数差不超过2份且金额差不超过5bp；按隔夜入库，核查对冲调整）'
+    # 港股每手数量约束可产生比美股份数取整更大的偏差，仅明确唯一
+    # 的同原币日间成交才可进入此路径；正式指数份数不重算。
+    if allow_hedge_variance and row.get('币种')=='HKD' and row.get('成交时段')=='日间':
+        if abs(difference)<=number(row['成交金额'],label+'成交金额')*Decimal('.005'):
+            return '港股日间对冲金额差异匹配（唯一互换行；差额不超过0.5%；保留原币金额，须核查对冲股数）'
     return ''
 
 
 def load_index_reports(folder, cutoff_date, codes, *, aliases=None):
-    """额度用指数库存：只取正式隔夜回报，不依赖股票回报或反算结果。"""
+    """额度用指数库存：日间与隔夜正式原币回报；不依赖成分股成交。"""
     folder,cutoff=Path(folder),day(cutoff_date)
     aliases={} if aliases is None else aliases
     if not isinstance(aliases,dict) or not all(isinstance(k,str) and isinstance(v,str) and k.strip() and v.strip()
@@ -267,9 +377,6 @@ def load_index_reports(folder, cutoff_date, codes, *, aliases=None):
         raise ValueError('客户映射应为非空客户名称到库存客户名称的映射')
     if any(aliases.get(v,v)!=v for v in aliases.values()): raise ValueError('客户映射不允许多层映射')
     codes=set(codes);files={};sources=[];output=[]
-    required={'代码','证券简称','交易方向','数量','成交均价','成交金额','交易对手'}
-    directions={'买入':'买入','卖出':'卖出','买入开仓':'买入','卖出平仓':'卖出',
-                '买入平仓':'买入','卖出开仓':'卖出'}
     for path in sorted(folder.glob('*.xlsx')):
         if path.name.startswith('~$') or '跨境收益互换成交回报' not in path.stem: continue
         match=re.search(r'(\d{8})',path.stem)
@@ -277,35 +384,42 @@ def load_index_reports(folder, cutoff_date, codes, *, aliases=None):
         date=day(match[1])
         if date>cutoff: continue
         digest=sha256(path)
-        duplicate=date in files
-        if duplicate and files[date][1]!=digest:
-            raise ValueError(f'{date}互换存在多份不同版本，请仅保留确认后的完整隔夜回报')
-        sources.append({'业务日期':date,'类型':'额度指数库存（隔夜回报）','源文件':path.name,'SHA256':digest,
-                        '读取状态':'相同副本，忽略' if duplicate else '已读取'})
-        if not duplicate: files[date]=(path,digest)
-    if not files: raise ValueError('截至指定日没有隔夜成交回报，无法确认MSCI已占用库存；请放入输入/成交回报')
-    for date,(path,digest) in sorted(files.items()):
-        data=rows(path,'隔夜成交回报',required_columns=required)
-        for n,row in data:
+        kind=swap_file_kind(path)
+        key=(date,kind)
+        duplicate=key in files
+        if duplicate and files[key][1]!=digest:
+            raise ValueError(f'{date}{kind}存在多份不同版本，请仅保留确认后的完整成交回报')
+        sources.append({'业务日期':date,'类型':'额度指数库存（日间回报）' if kind=='日间互换' else '额度指数库存（隔夜回报）',
+                        '源文件':path.name,'SHA256':digest,'读取状态':'相同副本，忽略' if duplicate else '已读取'})
+        if not duplicate: files[key]=(path,digest)
+    if not files: raise ValueError('截至指定日没有正式互换成交回报，无法确认已占用库存；请放入输入/成交回报')
+    for date in sorted({d for d,_ in files}):
+        data=[]
+        for kind in ('日间互换','互换'):
+            if (date,kind) not in files: continue
+            path,digest=files[date,kind]
+            data.extend((key,row) for key,row in swap_rows(path,kind)
+                if str(row['代码']).strip().upper().removesuffix(' INDEX') in codes)
+            if sha256(path)!=digest: raise ValueError(f'读取期间回报已变化：{path.name}')
+        for _,row in normalized_swaps(data):
+            n=row['源行']; label=f'{row["源文件"]}!{n}'
             code=str(row['代码']).strip().upper().removesuffix(' INDEX')
-            if code not in codes: continue
-            label=f'{path.name}!{n}'
-            original=str(row['交易方向']).strip()
-            if original not in directions: raise ValueError(f'{label}未知互换交易方向：{original}')
             client=str(row['交易对手'] or '').strip();name=str(row['证券简称'] or '').strip()
             if not client or not name: raise ValueError(f'{label}缺少交易对手或指数名称')
             qty,price,amount=(number(row[k],label+'/'+k) for k in ('数量','成交均价','成交金额'))
             if abs(qty*price-amount)>Decimal('.01')+qty*Decimal('.0000005'):
                 raise ValueError(f'{label}数量×点位与金额不符，请核对源回报')
+            identifier=f'IDX-{date}-R{n}' if row['成交时段']=='隔夜' else f'IDX-{date}-DAY-R{n}'
             output.append(dict(zip(INDEX_COLUMNS,[datetime.strptime(date,'%Y%m%d'),aliases.get(client,client),
-                name,code,directions[original],qty,amount,price,f'IDX-{date}-R{n}']),
-                源文件=path.name,源行=n,原交易对手=client,原交易方向=original))
-        if sha256(path)!=digest: raise ValueError(f'读取期间回报已变化：{path.name}')
-    return pd.DataFrame(output,columns=INDEX_COLUMNS+['源文件','源行','原交易对手','原交易方向']),pd.DataFrame(sources)
+                name,code,row['交易方向'],qty,amount,price,identifier]),
+                源文件=row['源文件'],源行=n,原交易对手=client,原交易方向=row['原交易方向'],
+                币种=row['币种'],成交时段=row['成交时段']))
+    return check_trade_currencies(pd.DataFrame(output,columns=INDEX_COLUMNS+['源文件','源行','原交易对手','原交易方向','币种','成交时段'])),pd.DataFrame(sources)
 
 
 def stock_amount_in_direction(stock, direction):
     """按隔夜成交方向计算现货净额，同时保留流水中的实际方向及原金额。"""
+    requested_currency(stock,'现货净额')
     return sum((amount if side == direction else -amount
                 for side, amount in zip(stock['买卖方向'], stock['交易金额'])), Decimal(0))
 
@@ -339,10 +453,13 @@ def raw_inventory_groups(stock, relevant, aliases, label):
 
     output=[]
     for (code,side),group in stock.groupby(['指数代码',pairing_direction],sort=False):
+        currency=requested_currency(group,f'{label}/{code}/{side}')
         batches=list(group.groupby('备注',sort=False))
         swaps=[(n,r) for n,r in relevant.items() if str(r['代码']).strip().upper().removesuffix(' INDEX')==code
                and r['交易方向']==side]
-        if not swaps: raise ValueError(f'{label}/{code}/{side}互换匹配0行')
+        if not swaps: raise ValueError(f'{label}/{code}/{side}互换匹配0行，请核对日间/隔夜回报')
+        if any(r.get('币种','USD')!=currency for _,r in swaps):
+            raise ValueError(f'{label}/{code}/{side}股票和互换成交币种不符，禁止按金额跨币种直接配对')
         hints=[aliases.get(h,h) for _,g in batches
                for h in [g.iloc[0].get('备注客户','')]]
         swap_clients=[aliases.get(str(r['交易对手'] or '').strip(),str(r['交易对手'] or '').strip()) for _,r in swaps]
@@ -402,12 +519,13 @@ def load_reports(folder, cutoff_date, *, aliases=None):
         if path.name.startswith('~$'): continue
         kind = ('股票' if '定制指数成交回报' in path.stem else
                 '原始股票' if '境外现货委托明细' in path.stem else
-                '互换' if '跨境收益互换成交回报' in path.stem else None)
+                'swap' if '跨境收益互换成交回报' in path.stem else None)
         if kind is None: continue
         match = re.search(r'(\d{8})',path.stem)
         if not match: raise ValueError(f'回报文件名缺少业务日期：{path.name}')
         business_day = day(match[1])
         if business_day > cutoff: continue
+        if kind=='swap':kind=swap_file_kind(path)
         digest = sha256(path)
         key = (business_day,kind)
         if key in files and files[key][1] != digest:
@@ -419,8 +537,9 @@ def load_reports(folder, cutoff_date, *, aliases=None):
     if not files: raise ValueError('截至指定日期没有配套成交回报，请放入输入/成交回报')
     indices, securities, checks, audits = [], [], [], []
     for business_day in sorted({key[0] for key in files}):
-        swap_data=(rows(files[business_day,'互换'][0],'隔夜成交回报',required_columns=SWAP_REQUIRED)
-                   if (business_day,'互换') in files else [])
+        swap_files=[(kind,files[business_day,kind][0]) for kind in ('日间互换','互换') if (business_day,kind) in files]
+        swap_data=[(key,r) for kind,path in swap_files for key,r in swap_rows(path,kind)]
+        swap_label='、'.join(path.name for _,path in swap_files)
         def index_swap(row,notes=()):
             code=str(row.get('代码') or '').strip().upper().removesuffix(' INDEX')
             name=str(row.get('证券简称') or '').strip().upper()
@@ -437,7 +556,7 @@ def load_reports(folder, cutoff_date, *, aliases=None):
             relevant_codes.update(str(r.get('备注') or '').split('_',1)[0].strip().upper() for _,r in raw
                 if re.match(r'^(?:NU\d|MX|SOL|CCX)',str(r.get('备注') or '').strip().upper()) or
                    re.fullmatch(r'[A-Z0-9]+_[1-9][0-9]*',str(r.get('备注') or '').strip().upper()))
-            stock,audit=raw_execution_rows(candidate,business_day,relevant_codes,'USD',source_rows=raw)
+            stock,audit=raw_execution_rows(candidate,business_day,relevant_codes,'AUTO',source_rows=raw)
             audits.append(audit)
             if not other_days.empty:audits.append(other_days)
             if stock.empty:
@@ -455,20 +574,19 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                                 '读取状态':'无指数成交，沿用此前库存'})
                 continue
         elif not any(index_swap(r) for _,r in swap_data):
-            sources.append({'业务日期':business_day,'类型':'无指数成交日','源文件':files[business_day,'互换'][0].name,
+            sources.append({'业务日期':business_day,'类型':'无指数成交日','源文件':swap_label,
                             '读取状态':'无指数成交，沿用此前库存'})
             continue
-        if (business_day,'互换') not in files: raise ValueError(f'{business_day}缺少配套互换回报')
+        if not swap_files: raise ValueError(f'{business_day}缺少配套互换回报（日间/隔夜）')
         is_raw=(business_day,'原始股票') in files
         if not is_raw and (business_day,'股票') not in files:raise ValueError(f'{business_day}缺少配套股票回报（现货委托明细或旧股票回报）')
         stock_path = files[business_day,'原始股票' if is_raw else '股票'][0]
-        swap_path = files[business_day,'互换'][0]
         swaps = swap_data
         if is_raw:
             # 原始明细已经过字段、日期、零成交金额和数量校验，不能因无成交而吞掉异常。
             if (business_day,'股票') in files:
                 legacy=stock_rows(files[business_day,'股票'][0],business_day,aliases=aliases)
-                keys=['指数代码','买卖方向','证券代码']
+                keys=['指数代码','买卖方向','证券代码','币种']
                 fields=['交易数量','交易金额']
                 compare_stock=stock
                 if stock['备注客户'].ne('').all():
@@ -485,18 +603,10 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 if any(index_swap(r) for _,r in swaps):raise ValueError(f'{business_day}有指数隔夜成交但缺少股票成交')
                 sources.append({'业务日期':business_day,'类型':'无指数成交日','源文件':stock_path.name,'读取状态':'无指数成交，沿用此前库存'})
                 continue
-            relevant_codes=set(stock['指数代码'])
-        relevant, used = {}, set()
-        for n,row in swaps:
-            code = str(row['代码']).strip().upper().removesuffix(' INDEX')
-            if code in relevant_codes:
-                original = str(row['交易方向']).strip()
-                directions = {'买入':'买入','卖出':'卖出','买入开仓':'买入','卖出平仓':'卖出',
-                              '买入平仓':'买入','卖出开仓':'卖出'}
-                if original not in directions:
-                    raise ValueError(f'{swap_path.name}!{n}未知互换交易方向：{original}')
-                row = dict(row,原交易方向=original,交易方向=directions[original])
-                relevant[n] = row
+            relevant_codes=set(stock['指数代码'])|{str(r['代码']).strip().upper().removesuffix(' INDEX') for _,r in swaps
+                if r['成交时段']=='日间' and index_swap(r,stock['指数代码'])}
+        relevant, used = dict(normalized_swaps([(n,row) for n,row in swaps
+            if str(row['代码']).strip().upper().removesuffix(' INDEX') in relevant_codes])), set()
         assigned={}
         if is_raw:
             prepared=raw_inventory_groups(stock,relevant,aliases,business_day)
@@ -510,6 +620,9 @@ def load_reports(folder, cutoff_date, *, aliases=None):
             if len(notes)<2: continue
             eligible=[(n,r) for n,r in relevant.items() if str(r['代码']).strip().upper().removesuffix(' INDEX')==code
                 and r['交易方向']==direction and aliases.get(str(r['交易对手']).strip(),str(r['交易对手']).strip())==client]
+            currency=requested_currency(combined,f'{business_day}/{code}')
+            if any(r.get('币种','USD')!=currency for _,r in eligible):
+                raise ValueError(f'{business_day}/{code}股票和互换成交币种不符')
             amount=sum(combined['交易金额'],Decimal(0))
             if len(eligible)==1 and match_basis(amount,eligible[0][1],'合并互换/'):
                 if any(match_basis(sum(g['交易金额'],Decimal(0)),eligible[0][1],'分笔互换/')
@@ -518,6 +631,7 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 groups.append(((client,code,'；'.join(notes),direction),combined))
         for key, group in groups:
             client, code, remark, direction = key
+            currency=requested_currency(group,f'{business_day}/{code}/{remark}')
             amount = stock_amount_in_direction(group,direction)
             candidates = []
             for n,row in relevant.items():
@@ -526,6 +640,8 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 source_code = str(row['代码']).strip().upper().removesuffix(' INDEX')
                 if (source_code == code and str(row['交易方向']).strip() == direction
                         and aliases.get(source_client,source_client) == client):
+                    if row.get('币种','USD')!=currency:
+                        raise ValueError(f'{business_day}/{code}股票和互换成交币种不符')
                     single_swap=sum(str(r['代码']).strip().upper().removesuffix(' INDEX')==code and
                                     r['交易方向']==direction for r in relevant.values())==1
                     named = is_raw and group['备注客户'].ne('').all()
@@ -550,25 +666,32 @@ def load_reports(folder, cutoff_date, *, aliases=None):
             if not name or name == 'None': raise ValueError('互换回报指数名称为空')
             identifier = 'IDX-'+business_day+'-'+hashlib.sha256('|'.join(key).encode()).hexdigest()[:16]
             indices.append(dict(zip(INDEX_COLUMNS,[group.iloc[0]['日期'],client,name,code,direction,qty,swap_amount,price,identifier]),
-                                源文件=swap_path.name,源行=n,备注=remark,原交易对手=str(row['交易对手']).strip(),
-                                原交易方向=row['原交易方向']))
+                                源文件=row['源文件'],源行=row['源行'],备注=remark,原交易对手=str(row['交易对手']).strip(),
+                                原交易方向=row['原交易方向'],币种=currency,成交时段=row['成交时段']))
             for _,r in group.iterrows():
                 securities.append(dict(zip(STOCK_COLUMNS,[r['日期'],client,name,code,r['证券代码'],r['买卖方向'],
                     r['交易数量'],r['交易金额']/r['交易数量'],r['交易金额'],identifier+'-R'+str(r['源行']),identifier]),
-                    源文件=stock_path.name,源行=int(r['源行']),备注=r['备注'],
+                    源文件=stock_path.name,源行=int(r['源行']),备注=r['备注'],币种=currency,
                     **{k:r[k] for k in r.index if k in {'交易日','日期依据','市场时区','交易市场','组合编号','组合名称','资金账号','通道机构名称','备注客户'} or k.endswith(('_北京时间','_市场'))}))
+            native_amounts={'股票金额':amount,'互换金额':swap_amount,'金额差额':amount-swap_amount,
+                '股票买入金额':sum(group.loc[group['买卖方向'].eq('买入'),'交易金额'],Decimal(0)),
+                '股票卖出金额':sum(group.loc[group['买卖方向'].eq('卖出'),'交易金额'],Decimal(0)),
+                '数量乘点位与金额差额':qty*price-swap_amount}
+            unit_gap=(amount/price).quantize(Decimal(1),rounding='ROUND_HALF_UP')-qty
+            session=row['成交时段']
             checks.append({'日期':group.iloc[0]['日期'],'客户名称':client,'指数代码':code,'备注':remark,
-                '方向':direction,'匹配依据':basis,'股票金额USD':amount,'互换金额USD':swap_amount,'金额差额USD':amount-swap_amount,
-                '股票买入金额USD':sum(group.loc[group['买卖方向'].eq('买入'),'交易金额'],Decimal(0)),
-                '股票卖出金额USD':sum(group.loc[group['买卖方向'].eq('卖出'),'交易金额'],Decimal(0)),
+                '方向':direction,'匹配依据':basis,'币种':currency,'成交时段':session,
+                **{k+'_原币':v for k,v in native_amounts.items()},
+                **{k+'USD':v if currency=='USD' else None for k,v in native_amounts.items()},
                 '金额差额折合份数':(amount-swap_amount)/price,
-                '回报金额反推份数':(amount/price).quantize(Decimal(1),rounding='ROUND_HALF_UP'),
-                '反推与隔夜份数差':(amount/price).quantize(Decimal(1),rounding='ROUND_HALF_UP')-qty,
-                '源指数份数':qty,'源成交点位':price,'数量乘点位与金额差额USD':qty*price-swap_amount,
-                '股票行数':len(group),'互换源行':n,'客户归属依据':('备注客户约束＋隔夜金额唯一配对' if group['备注客户'].ne('').any() else '隔夜回报唯一金额配对') if is_raw else '股票回报客户与隔夜映射',
+                '回报金额反推份数':unit_gap+qty,'反推与正式份数差':unit_gap,
+                '反推与隔夜份数差':unit_gap if session=='隔夜' else None,
+                '源指数份数':qty,'源成交点位':price,
+                '股票行数':len(group),'互换源行':row['源行'],'互换源文件':row['源文件'],
+                '客户归属依据':(f'备注客户约束＋{session}金额唯一配对' if group['备注客户'].ne('').any() else f'{session}回报唯一金额配对') if is_raw else f'股票回报客户与{session}映射',
                 '股票输入类型':'现货委托明细' if is_raw else '旧股票成交回报'})
         unmatched = set(relevant)-used
-        if unmatched: raise ValueError(f'{swap_path.name}相关指数存在未配对互换行{sorted(unmatched)}，检查缺少股票成交或重复互换')
+        if unmatched: raise ValueError(f'{swap_label}相关指数存在未配对互换行{sorted(unmatched)}，检查缺少股票成交或重复互换')
     from .hedge_adjustments import load_adjustments
     adjustments=load_adjustments([(d,path) for (d,kind),(path,_) in files.items() if kind=='原始股票'])
     raw_audit=pd.concat(audits,ignore_index=True) if audits else pd.DataFrame()
@@ -579,5 +702,5 @@ def load_reports(folder, cutoff_date, *, aliases=None):
     for key,(path,digest) in files.items():
         if sha256(path) != digest: raise ValueError(f'读取期间回报已变化：{path.name}，请重新运行')
     if not indices: raise ValueError('截至指定日没有历史指数成交记录，无法从回报确认初始库存；请补充历史回报')
-    return Reports(pd.DataFrame(indices),pd.DataFrame(securities),pd.DataFrame(checks),pd.DataFrame(sources),
+    return Reports(check_trade_currencies(pd.DataFrame(indices)),check_trade_currencies(pd.DataFrame(securities)),pd.DataFrame(checks),pd.DataFrame(sources),
                    raw_audit,adjustments)

@@ -48,8 +48,11 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
             direction=str(row.get('委托方向')).strip()
             registered = day_trades.loc[day_trades['指数代码'].eq(code)]
             if registered.empty:
-                raise ValueError(f'{date}/{code}原始明细有成交但隔夜回报尚未入库，请补充正式隔夜回报')
-            if hint or not registered['买卖方向'].eq(direction).any():
+                raise ValueError(f'{date}/{code}原始明细有成交但正式回报尚未入库，请补充日间/隔夜回报')
+            currency=str(row.get('币种') or '').strip().upper()
+            if not registered['币种'].eq(currency).all():
+                raise ValueError(f'{date}/{code}股票和互换成交币种不符，请核对日间/隔夜正式回报')
+            if currency=='HKD' or hint or not registered['买卖方向'].eq(direction).any():
                 correction_codes.add(code)
         # 同指数当天可同时有其他客户的正常卖出；仍须逐备注核对景林式回调。
         batch_sides = {}
@@ -62,25 +65,25 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
         for code in sorted(correction_codes):
             matching_rows = [(n, row) for n, row in detail_rows
                              if str(row.get('备注') or '').strip().split('_',1)[0].strip().upper() == code]
-            stock, _ = raw_execution_rows(path,date,[code],source_rows=matching_rows)
+            stock, _ = raw_execution_rows(path,date,[code],currency='AUTO',source_rows=matching_rows)
             registered = day_trades.loc[day_trades['指数代码'].eq(code)].rename(columns={
                 '指数代码':'代码','买卖方向':'交易方向','交易份数':'数量',
                 '指数点位':'成交均价','交易金额':'成交金额','客户名称':'交易对手',
             })
-            relevant=registered.set_index('源行').to_dict('index')
+            relevant=registered.set_index(['源文件','源行'],drop=False).to_dict('index')
             matched=raw_inventory_groups(stock,relevant,aliases,date)
             if set(relevant)!={n for _,_,n in matched}:
-                raise ValueError(f'{date}/{code}存在未配对隔夜记录，请核对客户及成交备注')
+                raise ValueError(f'{date}/{code}存在未配对正式回报，请核对客户及成交备注')
         if sha256(path)!=digest: raise ValueError(f'读取期间回报已变化：{path.name}')
         sources=pd.concat([sources,pd.DataFrame([{'业务日期':date,'类型':'成交完整性检查（不作库存成本）',
-            '源文件':path.name,'SHA256':digest,'读取状态':f'已核对隔夜记录、备注客户及同备注反向对冲；跨日未采用{len(other_days)}行'}])],ignore_index=True)
+            '源文件':path.name,'SHA256':digest,'读取状态':f'已核对日间/隔夜正式记录、备注客户及同备注反向对冲；跨日未采用{len(other_days)}行'}])],ignore_index=True)
     if alias_path.exists():
         sources=pd.concat([sources,pd.DataFrame([{'类型':'客户映射','源文件':alias_path.name,
             'SHA256':sha256(alias_path)}])],ignore_index=True)
     return trades,sources
 
 
-def remaining_index_costs(trades, usd_cny):
+def remaining_index_costs(trades, usd_cny, *, hkd_cny=None):
     """按客户分别FIFO核销原始本金，汇总绝对占用，客户间多空不抵消。"""
     from .holdings import fifo_index_principal
     fx=Decimal(str(usd_cny))
@@ -96,6 +99,16 @@ def remaining_index_costs(trades, usd_cny):
             raise ValueError(f'指数库存{col}无效')
     costs,_,_=fifo_index_principal(trades)
     result=costs.rename(columns={'FIFO剩余成本USD':'剩余成本USD'})
+    if '币种' in result and result['币种'].ne('USD').any():
+        hkd=Decimal(str(hkd_cny)) if hkd_cny is not None else None
+        if hkd is None or not hkd.is_finite() or hkd<=0:
+            raise ValueError('HKD/CNY必须为正有限数，港元本金不能按美元汇率折算')
+        rates={'USD':fx,'HKD':hkd}
+        if not set(result['币种']).issubset(rates):raise ValueError('不支持指数库存币种')
+        result['剩余成本_原币']=result['FIFO剩余成本_原币']
+        result['换算汇率_CNY每原币']=result['币种'].map(rates)
+        result['已占用成本CNY']=[abs(v)*r for v,r in zip(result['剩余成本_原币'],result['换算汇率_CNY每原币'])]
+        return result[columns+['币种','剩余成本_原币','换算汇率_CNY每原币']]
     result['已占用成本CNY']=[abs(v)*fx for v in result['剩余成本USD']]
     return result[columns]
 

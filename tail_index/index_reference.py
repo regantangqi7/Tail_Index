@@ -14,7 +14,7 @@ from tail_index.website import open_snapshot
 
 # CCX清单已核对的市场后缀。OO沿用US行情标识以兼容既有缓存，
 # 显式保留粉单市场属性，由真实行情核验交易所，不按股票代码白名单处理。
-CCX_MARKET_SUFFIXES = {'O':' UW Equity','N':' UN Equity','OO':' US Equity'}
+CCX_MARKET_SUFFIXES = {'O':' UW Equity','N':' UN Equity','OO':' US Equity','HK':' HK Equity'}
 
 
 class UnmappedSecurityError(ValueError):
@@ -53,29 +53,39 @@ def calculate_index_reference(basket, quotes, index_ticker, *, fx_to_usd=None):
     if quotes.index.duplicated().any() or not {'PX_LAST','CRNCY'}.issubset(quotes.columns):
         raise ValueError('行情重复或缺少价格/币种。')
     rows,base_value,live_value = [],Decimal(0),Decimal(0)
+    native_base,native_live=Decimal(0),Decimal(0)
+    currencies=set()
     for _,row in basket.iterrows():
         ticker = row['证券代码']
         if ticker not in quotes.index:
             raise ValueError(f'缺少成分股行情：{ticker}')
         quote = quotes.loc[ticker]
         # 合成点位也核对实际行情市场；离线价格表可不含交易所字段。
-        if row.get('清单交易市场')=='粉单市场' and (
+        market=row.get('清单交易市场')
+        if market in {'粉单市场','港交所'} and (
                 quote.get('行情来源')=='腾讯财经' or 'ID_MIC_PRIM_EXCH' in quote):
             from .order_template import resolve_order_identity
-            resolve_order_identity(ticker,quote,expected_market='粉单市场')
+            resolve_order_identity(ticker,quote,expected_market=market)
         currency = quote['CRNCY']
+        expected=row.get('报价币种')
+        if isinstance(expected,str) and expected and expected!=currency:
+            raise ValueError(f'{ticker}清单与行情币种不一致：{expected}/{currency}')
+        currencies.add(currency)
         rate = Decimal(1) if currency=='USD' else positive_decimal(
             (fx_to_usd or {}).get(currency),f'{ticker} {currency}兑USD汇率')
         shares = positive_decimal(row['清单股数'],f'{ticker}每份股数')
+        native_price=positive_decimal(row['调整后开盘参考价'],f'{ticker}本币基准价')
         base_price = (positive_decimal(row['调整后开盘参考价_USD'],f'{ticker}基准价USD')
-                      if '调整后开盘参考价_USD' in row else positive_decimal(row['调整后开盘参考价'],f'{ticker}本币基准价')*rate)
+                      if '调整后开盘参考价_USD' in row and pd.notna(row['调整后开盘参考价_USD']) else native_price*rate)
         local_price = positive_decimal(quotes.loc[ticker,'PX_LAST'],f'{ticker}最新价')
+        native_base+=shares*native_price
+        native_live+=shares*local_price
         live_price = local_price*rate
         base_part,live_part = shares*base_price,shares*live_price
         base_value += base_part
         live_value += live_part
         rows.append({'彭博代码':ticker,'每份股数':float(shares),'报价币种':currency,
-            '最新参考价_原币':float(local_price),'换算汇率_USD每原币':float(rate),'清单基准价_USD':float(base_price),
+            '最新参考价_原币':float(local_price),'清单基准价_原币':float(native_price),'换算汇率_USD每原币':float(rate),'清单基准价_USD':float(base_price),
             '最新参考价_USD':float(live_price),'价格变动倍数':float(live_price/base_price),
             '基准点位贡献':float(base_part),'最新点位贡献':float(live_part),
             '价格更新日期':quotes.loc[ticker,'LAST_UPDATE_DT'] if 'LAST_UPDATE_DT' in quotes.columns else None})
@@ -91,6 +101,15 @@ def calculate_index_reference(basket, quotes, index_ticker, *, fx_to_usd=None):
     result = {'参考点位_USD':live_value,'清单基准点位_USD':base_value,
         '彭博指数对照价_USD':comparison,
         '相对彭博指数价差比例':live_value/comparison-1 if comparison is not None else None}
+    if currencies=={'HKD'}:
+        result.update({'参考点位_HKD':native_live,'清单基准点位_HKD':native_base,'指数报价币种':'HKD'})
+        if index_ticker in quotes.index and quotes.loc[index_ticker,'CRNCY']=='HKD':
+            try:
+                native_comparison=positive_decimal(quotes.loc[index_ticker,'PX_LAST'],'指数对照价')
+                result['彭博指数对照价_HKD']=native_comparison
+                result['相对彭博指数价差比例']=native_live/native_comparison-1
+            except ValueError:
+                pass
     return detail,result
 
 
@@ -226,25 +245,36 @@ def load_index_basket(index_code, as_of, website_dir):
     if item['provider'] == 'ccx':
         original['源证券代码'] = original['证券代码']
         tickers = original['证券代码'].astype('string').str.strip().str.upper()
-        parsed = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*(?:\.[A-Z0-9]+)?)\.(OO|O|N)$', expand=True)
+        parsed = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*(?:\.[A-Z0-9]+)?)\.(OO|O|N|HK)$', expand=True)
         mapped = parsed[0] + parsed[1].map(CCX_MARKET_SUFFIXES)
+        hk = parsed[1].eq('HK').fillna(False)
+        valid_hk = parsed[0].str.fullmatch(r'\d{1,5}',na=False)
+        mapped.loc[hk&~valid_hk]=pd.NA
+        mapped.loc[hk&valid_hk]=parsed.loc[hk&valid_hk,0].str.zfill(5)+' HK Equity'
         if mapped.isna().any():
             raise UnmappedSecurityError(index_code,tickers.loc[mapped.isna()].tolist())
         original['证券代码'] = mapped
-        original['清单交易市场'] = parsed[1].map({'OO':'粉单市场'}).fillna('')
+        original['清单交易市场'] = parsed[1].map({'OO':'粉单市场','HK':'港交所'}).fillna('')
     # 其他供应商明确使用的粉单交易所标识也进入共用市场属性。
     if '清单交易市场' not in original:
         original['清单交易市场']=''
     explicit_otc=original['证券代码'].astype('string').str.endswith((' PQ Equity',' UV Equity'),na=False)
     original.loc[explicit_otc,'清单交易市场']='粉单市场'
+    hk=original['证券代码'].astype('string').str.endswith(' HK Equity',na=False)
+    if hk.any():
+        symbols=original.loc[hk,'证券代码'].astype('string').str.extract(r'^(\d{1,5}) HK Equity$',expand=False)
+        if symbols.isna().any():
+            raise UnmappedSecurityError(index_code,original.loc[hk,'证券代码'].tolist())
+        original.loc[hk,'证券代码']=symbols.str.zfill(5)+' HK Equity'
+        original.loc[hk,'清单交易市场']='港交所'
     basket,exits=active_basket(original,index_code)
     currencies=[]
     for _,row in basket.iterrows():
         if pd.isna(row['证券简称']) or not str(row['证券简称']).strip(): raise ValueError(f'{index_code}证券简称为空')
         positive_decimal(row['调整后开盘参考价'],'清单本币参考价')
         market=security_market_group(row['证券代码'])
-        if market not in {'US','KR'}: raise ValueError(f'{index_code}/{row["证券代码"]}尚缺报价币种映射')
-        currencies.append({'US':'USD','KR':'KRW'}[market])
+        if market not in {'US','KR','HK'}: raise ValueError(f'{index_code}/{row["证券代码"]}尚缺报价币种映射')
+        currencies.append({'US':'USD','KR':'KRW','HK':'HKD'}[market])
     basket['报价币种']=currencies
     if set(currencies)=={'USD'}: basket['调整后开盘参考价_USD']=pd.to_numeric(basket['调整后开盘参考价'],errors='raise')
     basis={'供应商':item['provider'],'指数代码':index_code,'数据依据':'仅计算清单',

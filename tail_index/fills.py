@@ -155,10 +155,18 @@ def infer_report_groups(stocks, baskets):
             labels = dict(zip(keys,key))
             code = labels['指数代码']
             basket = baskets[code].copy()
+            currencies=set(group['币种'].fillna('USD')) if '币种' in group else {'USD'}
+            if len(currencies)!=1:
+                raise ValueError(f'{code}同一指数混有多个成交币种，禁止混算点位或金额')
+            currency=next(iter(currencies))
+            if currency in {'USD','HKD'} and '报价币种' in basket and set(basket['报价币种'])!={currency}:
+                raise ValueError(f'{code}成交币种{currency}与当日成分清单报价币种不符')
             if '交易市场' in group:
                 from .quota import security_market_group,GAMS_MARKETS
                 expected={t.split()[0]:security_market_group(t) for t in basket['证券代码']}
                 for _,r in group.iterrows():
+                    if pd.isna(r['交易市场']) and currency=='USD' and pd.isna(r.get('委托序号')):
+                        continue  # 旧美元简版无市场，原始委托明细仍逐行验证。
                     actual=GAMS_MARKETS.get(r['交易市场'])
                     if actual is None or actual!=expected.get(r['证券代码']):
                         raise ValueError(f'{code}/{r["证券代码"]}回报交易市场与成分清单不符：{r["交易市场"]}')
@@ -185,8 +193,12 @@ def infer_report_groups(stocks, baskets):
             for side in ('买入','卖出'):
                 column = f'原始{side}金额_USD'
                 summary[column] = sum(group[column],Decimal(0))
-            target.append({**labels,'清单日期':baskets[code].attrs.get('清单日期',''),**summary})
-            for field,value in {'层级':level,**labels}.items(): detail[field] = value
+            # 原币反算，不允许对港元结果继续使用USD列名。
+            if currency!='USD':
+                summary={k.removesuffix('_USD')+'_'+currency if k.endswith('_USD') else k:v for k,v in summary.items()}
+                detail=detail.rename(columns={k:k.removesuffix('_USD')+'_'+currency for k in detail if k.endswith('_USD')})
+            target.append({**labels,'币种':currency,'清单日期':baskets[code].attrs.get('清单日期',''),**summary})
+            for field,value in {'层级':level,'币种':currency,**labels}.items(): detail[field] = value
             details.append(detail)
     from .hedge import execution_warnings
     warnings = execution_warnings(original_stocks)

@@ -1,4 +1,4 @@
-"""腾讯财经美股快照、未复权日线及在岸美元兑人民币。"""
+"""腾讯财经美港股快照、未复权日线及明确币对汇率。"""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
@@ -13,6 +13,7 @@ QUOTE_URL = 'https://qt.gtimg.cn/q='
 DAY_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?'
 QUOTE_ROWS = re.compile(r'v_([A-Za-z0-9._-]+)="([^"]*)"')
 US_TICKER = re.compile(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|PQ) Equity')
+HK_TICKER = re.compile(r'(\d{5}) HK Equity')
 # 腾讯返回的市场代码，按市场核对清单，保留供应商真实代码用于审计。
 US_MARKETS = {
     'OQ': ({'UW','UQ','UR'}, '纳斯达克'),
@@ -54,13 +55,24 @@ def us_market(ticker, raw_code):
     return symbol, market
 
 
+def equity_market(ticker, raw_code):
+    '''依据腾讯市场与真实证券代码确认证券身份。'''
+    hk = HK_TICKER.fullmatch(ticker)
+    if hk:
+        if str(raw_code) != hk[1]:
+            raise ValueError(f'清单代码{ticker}与腾讯证券代码{raw_code}冲突')
+        return hk[1], '港交所'
+    return us_market(ticker, raw_code)
+
+
 def _equity_rows(tickers, now):
     requests = {}
     for ticker in dict.fromkeys(tickers):
-        match = US_TICKER.fullmatch(ticker)
-        if match is None:
-            raise ValueError(f'{ticker}不在当前美元股票行情范围')
-        requests.setdefault('us'+match[1], []).append(ticker)
+        hk = HK_TICKER.fullmatch(ticker)
+        us = US_TICKER.fullmatch(ticker)
+        if not hk and not us:
+            raise ValueError(f'{ticker}不在当前美港股行情范围')
+        requests.setdefault(('hk'+hk[1]) if hk else ('us'+us[1]), []).append(ticker)
     keys = list(requests)
     if not keys:
         return {}, []
@@ -92,16 +104,30 @@ def _equity_rows(tickers, now):
         for ticker in linked_tickers:
             f = data.get(key, [])
             try:
-                if len(f)<36 or f[35]!='USD':
-                    raise ValueError('缺少报价、字段不足或币种不是USD')
-                us_market(ticker,f[2])
+                hk=bool(HK_TICKER.fullmatch(ticker))
+                currency='HKD' if hk else 'USD'
+                if hk:
+                    # 港股报价使用实测字段：0为港股行情标识，75为货币，60为每手股数。
+                    # 不能把同一港股的人民币/美元柜台误当港元股票。
+                    if len(f)<76 or f[0]!='100' or f[75]!='HKD':
+                        raise ValueError('缺少港股报价、字段不足或币种不是HKD')
+                    lot=positive(f[60])
+                    if not lot.is_integer():
+                        raise ValueError('港股每手股数必须为正整数')
+                    stamp=pd.Timestamp(datetime.strptime(f[30],'%Y/%m/%d %H:%M:%S')).tz_localize('Asia/Hong_Kong')
+                else:
+                    if len(f)<36 or f[35]!='USD':
+                        raise ValueError('缺少报价、字段不足或币种不是USD')
+                    stamp=pd.Timestamp(datetime.strptime(f[30],'%Y-%m-%d %H:%M:%S')).tz_localize('America/New_York')
+                equity_market(ticker,f[2])
                 price = positive(f[3])
-                stamp = pd.Timestamp(datetime.strptime(f[30],'%Y-%m-%d %H:%M:%S')).tz_localize('America/New_York')
                 if not -pd.Timedelta(minutes=5) <= now-stamp <= pd.Timedelta(days=7):
                     raise ValueError(f'报价时间异常或过旧：{stamp}')
-                result[ticker] = {'PX_LAST':price,'CRNCY':'USD','NAME':f[1],
+                result[ticker] = {'PX_LAST':price,'CRNCY':currency,'NAME':f[1],
                     'LAST_UPDATE_DT':stamp.date().isoformat(),'报价时间':stamp.isoformat(),
                     '行情来源':'腾讯财经','腾讯代码':f[2]}
+                if hk:
+                    result[ticker]['手数单位']=int(lot)
             except (ValueError, OverflowError) as error:
                 notes.append(f'{ticker}：{error}')
     return result, notes
@@ -122,7 +148,7 @@ def stock_closes(tickers, as_of):
 
     def fetch(item):
         ticker, quote = item
-        key = 'us'+quote['腾讯代码']
+        key = ('hk' if quote['CRNCY']=='HKD' else 'us')+quote['腾讯代码']
         # 此端点的结束日期不包含在结果中。只读取 day，排除复权序列及 qt 快照。
         query = urlencode({'param':f'{key},day,{target},{target+timedelta(days=1)},3,'})
         try:
@@ -134,7 +160,7 @@ def stock_closes(tickers, as_of):
             if len(rows)!=1:
                 raise ValueError('该日未复权日线缺失或重复')
             return ticker, {'PX_LAST':positive(rows[0][2]),'价格日期':target.isoformat(),
-                '来源':'腾讯财经日K（USD，未复权）','证券名称':quote['NAME'],'行情代码':key}, None
+                '来源':f'腾讯财经日K（{quote["CRNCY"]}，未复权）','证券名称':quote['NAME'],'行情代码':key,'币种':quote['CRNCY']}, None
         except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
             return ticker, None, f'{ticker}：{error}'
 
@@ -146,17 +172,30 @@ def stock_closes(tickers, as_of):
     return result,notes
 
 
+def currency_pairs(pairs,*,now=None):
+    """读取明确的腾讯汇率币对（每一单位base对应quote），拒绝未返回或错误市场/时点。"""
+    pairs=list(dict.fromkeys(pairs))
+    if not pairs or not all(re.fullmatch(r'[A-Z]{6}', p) for p in pairs):
+        raise ValueError('汇率币对代码无效')
+    raw=get_bytes(QUOTE_URL+','.join('fx'+p for p in pairs)).decode('gbk')
+    payload=QUOTE_ROWS.findall(raw)
+    clock=utc_now(now)
+    result={}
+    for pair in pairs:
+        key='fx'+pair
+        quotes=[v.split('~') for k,v in payload if k==key]
+        if len(quotes)!=1 or len(quotes[0])<6 or quotes[0][0]!='310' or quotes[0][2]!=pair:
+            raise ValueError(f'腾讯未返回唯一有效的{pair[:3]}/{pair[3:]}币对')
+        fields=quotes[0]
+        rate=positive(fields[3])
+        stamp=pd.Timestamp(datetime.strptime(fields[5],'%Y%m%d%H%M%S'),tz='Asia/Shanghai')
+        if not -pd.Timedelta(minutes=5) <= clock-stamp <= pd.Timedelta(days=7):
+            raise ValueError(f'腾讯{pair[:3]}/{pair[3:]}报价时间异常或过旧：{stamp}')
+        result[pair]={'provider':'腾讯财经','symbol':key,'base':pair[:3],'quote':pair[3:],'rate':rate,
+                      'quote_time':stamp.isoformat(),'quote_date':stamp.date().isoformat(),
+                      'fetched_at':clock.isoformat(),'time_precision':'second','interval':'latest'}
+    return result
+
+
 def usd_cny(*,now=None):
-    raw = get_bytes(QUOTE_URL+'fxUSDCNY').decode('gbk')
-    quotes = [v.split('~') for k,v in QUOTE_ROWS.findall(raw) if k=='fxUSDCNY']
-    if len(quotes)!=1 or len(quotes[0])<6 or quotes[0][2]!='USDCNY':
-        raise ValueError('腾讯未返回唯一有效的USD/CNY币对')
-    fields = quotes[0]
-    rate = positive(fields[3])
-    stamp = pd.Timestamp(datetime.strptime(fields[5],'%Y%m%d%H%M%S'),tz='Asia/Shanghai')
-    clock = utc_now(now)
-    if not -pd.Timedelta(minutes=5) <= clock-stamp <= pd.Timedelta(days=7):
-        raise ValueError(f'腾讯USD/CNY报价时间异常或过旧：{stamp}')
-    return {'provider':'腾讯财经','symbol':'fxUSDCNY','base':'USD','quote':'CNY','rate':rate,
-            'quote_time':stamp.isoformat(),'quote_date':stamp.date().isoformat(),
-            'fetched_at':clock.isoformat(),'time_precision':'second','interval':'latest'}
+    return currency_pairs(['USDCNY'],now=now)['USDCNY']

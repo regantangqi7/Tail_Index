@@ -1,4 +1,4 @@
-"""USD/CNY使用腾讯财经，Yahoo备用。保留旧的KRW/CNY接口供历史调用。"""
+"""USD/CNY使用腾讯财经，Yahoo备用；HKD换算使用明确币对或同日ECB参考汇率。"""
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -149,3 +149,108 @@ def latest_krw_cny(cache_dir=None, *, now=None, bbg_host='localhost',bbg_port=81
     """1 KRW对应CNY；直接使用KRW/CNY币对，不将USD/CNY当作韩元汇率。"""
     return _latest_cny('KRW',_yfinance_krw_cny,_bloomberg_krw_cny,cache_dir,
                        now=now,bbg_host=bbg_host,bbg_port=bbg_port)
+
+
+# ECB日频欧元参考汇率；三条同日序列交叉换算，不使用最新汇率替代历史日。
+# 官方资料：https://data.ecb.europa.eu/data/datasets/EXR
+ECB_FX_URL='https://data-api.ecb.europa.eu/service/data/EXR/D.HKD+USD+CNY.EUR.SP00.A'
+
+
+def _get_ecb_bytes(url):
+    from .tencent import get_bytes
+    return get_bytes(url)
+
+
+def _ecb_hkd_rates(as_of,*,now=None):
+    import csv
+    from decimal import Decimal
+    from io import StringIO
+    from urllib.parse import urlencode
+    from .index_reference import positive_decimal
+    target=datetime.strptime(str(as_of).replace('-',''),'%Y%m%d').date().isoformat()
+    query=urlencode({'startPeriod':target,'endPeriod':target,'format':'csvdata'})
+    data=csv.DictReader(StringIO(_get_ecb_bytes(ECB_FX_URL+'?'+query).decode('utf-8-sig')))
+    values={}
+    for row in data:
+        c=row.get('CURRENCY')
+        if c not in {'USD','CNY','HKD'}: continue
+        if (row.get('KEY')!=f'EXR.D.{c}.EUR.SP00.A' or row.get('FREQ')!='D'
+                or row.get('CURRENCY_DENOM')!='EUR' or row.get('TIME_PERIOD')!=target
+                or row.get('EXR_TYPE')!='SP00' or row.get('EXR_SUFFIX')!='A' or c in values):
+            raise ValueError(f'ECB汇率{target}币对、日期或唯一性核验失败')
+        values[c]=positive_decimal(row.get('OBS_VALUE'),f'{target} {c}/EUR')
+    if set(values)!={'USD','CNY','HKD'}:
+        raise ValueError(f'ECB汇率缺少{target}的USD/CNY/HKD同日参考值')
+    stamp=pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
+    stamp=stamp.tz_localize('UTC') if stamp.tzinfo is None else stamp.tz_convert('UTC')
+    result={}
+    for base,quote in [('HKD','USD'),('HKD','CNY'),('USD','CNY')]:
+        result[base+'/'+quote]={'provider':'ECB欧元参考汇率交叉换算','symbol':f'EXR.D.{quote}.EUR.SP00.A / EXR.D.{base}.EUR.SP00.A',
+            'base':base,'quote':quote,'rate':float(values[quote]/values[base]),
+            'quote_date':target,'quote_time':None,'fetched_at':stamp.isoformat(),'time_precision':'date',
+            'interval':'daily_reference','reference_rates_per_EUR':{c:str(v) for c,v in values.items()},
+            'source_url':ECB_FX_URL+'?'+query}
+    return result
+
+
+def _latest_hkd_rates(*,now=None):
+    from .tencent import currency_pairs
+    quotes=currency_pairs(['USDHKD','HKDCNY','USDCNY'],now=now)
+    reverse=quotes['USDHKD']
+    hkd_usd={**reverse,'base':'HKD','quote':'USD','rate':1/reverse['rate'],
+             'source_pair':'USD/HKD','symbol':reverse['symbol']+' (reciprocal)'}
+    result={'HKD/USD':hkd_usd,'HKD/CNY':quotes['HKDCNY'],'USD/CNY':quotes['USDCNY']}
+    if len({r['quote_date'] for r in result.values()})!=1:
+        raise ValueError('腾讯美港人民币汇率报价日期不一致，请重试')
+    return result
+
+
+def hk_fx_rates(cache_dir=None,*,as_of=None,now=None):
+    """返回每1 HKD对应USD/CNY及每1 USD对应CNY。
+
+    实时=腾讯明确币对；历史=ECB同日交叉参考汇率，不使用固定联系汇率或前一日替代。
+    如香港已收盘但当天ECB尚未发布，允许同一天可验证的腾讯实时参考报价，并明确报价时点。
+    """
+    from .tencent import utc_now
+    clock=utc_now(now)
+    if as_of is None:
+        result=_latest_hkd_rates(now=clock)
+        name='HKD_FX_latest_'+clock.tz_convert('Asia/Taipei').strftime('%Y%m%d')+'.json'
+    else:
+        date=datetime.strptime(str(as_of).replace('-',''),'%Y%m%d').date()
+        today=clock.tz_convert('Asia/Taipei').date()
+        if date>today:
+            raise ValueError(f'汇率请求日期{date}不能晚于当前日期')
+        name='HKD_FX_'+date.strftime('%Y%m%d')+'.json'
+        # 同日正式参考值才允许复用，不把实时快照当作历史日汇率。
+        path=Path(cache_dir)/name if cache_dir is not None else None
+        if path is not None and path.is_file():
+            import json
+            cached=json.loads(path.read_text(encoding='utf8'))
+            from .index_reference import positive_decimal
+            if set(cached)=={'HKD/USD','HKD/CNY','USD/CNY'} and all(
+                    r.get('quote_date')==date.isoformat() and r.get('interval')=='daily_reference'
+                    and (r.get('base'),r.get('quote'))==tuple(pair.split('/'))
+                    and positive_decimal(r.get('rate'),pair)>0 for pair,r in cached.items()):
+                result=cached
+            else:
+                raise ValueError(f'{path.name}日期/币对格式异常，不能用于估值')
+        else:
+            try:
+                result=_ecb_hkd_rates(date.isoformat(),now=clock)
+            except (OSError,ValueError,KeyError) as error:
+                if date!=today:
+                    raise
+                result=_latest_hkd_rates(now=clock)
+                if any(r['quote_date']!=date.isoformat() for r in result.values()):
+                    raise ValueError(f'无法取得{date}对应的有效汇率') from error
+                for r in result.values():
+                    r['fallback_reason']=f'ECB当日参考价尚不可用：{error}；现使用同日时点腾讯报价'
+                name='HKD_FX_latest_'+date.strftime('%Y%m%d')+'.json'
+    if cache_dir is not None:
+        from .storage import atomic_json
+        path=Path(cache_dir).resolve()/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        atomic_json(path,result)
+        result={pair:{**r,'snapshot':str(path)} for pair,r in result.items()}
+    return result
