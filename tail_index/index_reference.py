@@ -282,7 +282,7 @@ def load_index_basket(index_code, as_of, website_dir):
            '零股数退出记录':exits,'收益类型':'按完整指数代码分别处理，未从尾缀推断'}
     basket.attrs['校验口径']=basis
     sources=[{'文件':item['path'],'日期':item['date'],'目录字节数':item['size'],'下载字节数':len(raw),
-              'SHA256':hashlib.sha256(raw).hexdigest(),'共享批次':str(snapshot.folder),'校验口径':basis}]
+              'SHA256':hashlib.sha256(raw).hexdigest(),**snapshot.source_info(item),'校验口径':basis}]
     return basket,item['date'],sources
 
 

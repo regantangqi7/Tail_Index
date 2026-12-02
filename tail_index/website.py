@@ -4,9 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from urllib.parse import urlencode
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
+import warnings
+import zlib
 from zoneinfo import ZoneInfo
 
 from .indexdata import (SITE, cache_path, date_key, discover_indices,
@@ -18,32 +21,118 @@ def required_files(directory, as_of):
     return list(discover_indices(directory,as_of,exclude_stale=True).values())
 
 
+class SnapshotIntegrityError(ValueError):
+    """缓存文件自身缺失、损坏或不符合当前格式；不可作为有效资料使用。"""
+
+
+def _read_member(archive, member):
+    try:
+        return archive.read(member)
+    except KeyError as error:
+        raise SnapshotIntegrityError(f'ZIP缺少必要文件：{member}') from error
+    except (BadZipFile, RuntimeError, NotImplementedError, zlib.error) as error:
+        raise SnapshotIntegrityError(f'ZIP成员无法读取：{member}（{error}）') from error
+
+
+def _read_json(raw, member):
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError) as error:
+        raise SnapshotIntegrityError(f'{member}格式不正确：{error}') from error
+
+
 class WebsiteSnapshot:
     def __init__(self, path, as_of):
         self.folder = Path(path).resolve()
         self.as_of = date_key(as_of)
-        with ZipFile(self.folder) as archive:
-            if len(archive.namelist()) != len(set(archive.namelist())):
-                raise ValueError('资料ZIP存在重名成员')
-            self.manifest = json.loads(archive.read('manifest.json'))
-            raw = archive.read('indexdata_list.json')
-        if self.manifest.get('schema_version')!=1 or self.manifest.get('as_of')!=self.as_of:
-            raise ValueError('资料缓存版本或日期不符')
-        if hashlib.sha256(raw).hexdigest()!=self.manifest['directory_sha256']:
-            raise ValueError('资料目录SHA256不符；请明确刷新该日缓存')
-        self.directory = json.loads(raw)
-        self.records = {r['path']:r for r in self.manifest['files']}
+        try:
+            with ZipFile(self.folder) as archive:
+                names = archive.namelist()
+                if len(names) != len(set(names)):
+                    raise SnapshotIntegrityError('资料ZIP存在重名成员')
+                self.manifest = _read_json(_read_member(archive,'manifest.json'),'manifest.json')
+                raw = _read_member(archive,'indexdata_list.json')
+        except BadZipFile as error:
+            raise SnapshotIntegrityError(f'资料ZIP损坏或格式错误：{self.folder.name}') from error
+        if (not isinstance(self.manifest,dict) or self.manifest.get('schema_version')!=1
+                or self.manifest.get('as_of')!=self.as_of):
+            raise SnapshotIntegrityError('资料缓存版本或日期不符')
+        if hashlib.sha256(raw).hexdigest()!=self.manifest.get('directory_sha256'):
+            raise SnapshotIntegrityError('资料目录SHA256不符；请明确刷新该日缓存')
+        self.directory = _read_json(raw,'indexdata_list.json')
+        if not isinstance(self.directory,dict) or not isinstance(self.directory.get('files'),list):
+            raise SnapshotIntegrityError('资料目录格式错误：缺少files清单')
+        for item in self.directory['files']:
+            if (not isinstance(item,dict)
+                    or any(not isinstance(item.get(k),str) or not item[k] for k in ('dir','name','path'))
+                    or 'date' not in item or 'size' not in item):
+                raise SnapshotIntegrityError('网站目录格式错误：文件记录字段不完整')
+        records = self.manifest.get('files')
+        if not isinstance(records,list):
+            raise SnapshotIntegrityError('manifest.json缺少files清单')
+        self.records = {}
+        self.manual_files = {}
+        for record in records:
+            if (not isinstance(record,dict)
+                    or any(not isinstance(record.get(k),str) or not record[k] for k in ('path','date','sha256'))
+                    or 'directory_size' not in record):
+                raise SnapshotIntegrityError('manifest.json文件记录字段不完整')
+            if record['path'] in self.records:
+                raise SnapshotIntegrityError(f'manifest.json存在重名文件：{record["path"]}')
+            self.records[record['path']] = record
+
+    def include_manual_ccx(self):
+        """仅补充本日、网站未发布同日版本的CCX清单，不修改原ZIP或官方目录校验值。"""
+        folder = self.folder.parent/'补充清单'
+        if not folder.is_dir():
+            return
+        provider_dir = 'CCX/AugmentedData/csv/指数计算清单'
+        official = {item['name'].casefold() for item in self.directory['files']
+                    if item['dir'].casefold()==provider_dir.casefold()}
+        for path in sorted(folder.iterdir()):
+            match = re.fullmatch(r'(CCX[A-Z0-9]+)_指数计算清单_(\d{8})\.csv',path.name,re.I)
+            if not path.is_file() or not match or match[2]!=self.as_of:
+                continue
+            name = f'{match[1].upper()}_指数计算清单_{self.as_of}.csv'
+            if name.casefold() in official:
+                continue  # 同日正式网站版本优先；人工文件不能覆盖它。
+            remote = provider_dir+'/'+name
+            if remote in self.manual_files:
+                raise ValueError(f'人工补充清单同日文件重复：{name}')
+            raw = path.read_bytes()
+            try:
+                validate_csv_size(raw,len(raw),path.name)
+            except ValueError as error:
+                raise ValueError(f'人工补充清单无法读取：{path}（{error}）') from error
+            if not raw.strip() or raw.lstrip(b'\xef\xbb\xbf \r\n').lower().startswith((b'<html',b'<!doctype html')):
+                raise ValueError(f'人工补充清单不是有效CSV：{path}')
+            self.manual_files[remote] = (raw,path.resolve())
+            self.directory['files'].append(dict(dir=provider_dir,name=name,path=remote,
+                                                date=self.as_of,size=len(raw)))
+
+    def source_info(self,item):
+        if item['path'] in self.manual_files:
+            return {'资料来源':'人工补充清单','共享批次':str(self.manual_files[item['path']][1])}
+        return {'资料来源':'网站缓存','共享批次':str(self.folder)}
 
     def read(self,item):
         remote = item['path']
         cache_path(self.folder.parent,remote)  # 仅校验路径；不解压至磁盘。
+        if remote in self.manual_files:
+            return self.manual_files[remote][0]
         record = self.records.get(remote)
         if record is None or record['date']!=item['date'] or record['directory_size']!=item['size']:
-            raise ValueError(f'资料未绑定到本日缓存：{remote}')
-        with ZipFile(self.folder) as archive: raw = archive.read(remote)
+            raise SnapshotIntegrityError(f'资料未绑定到本日缓存：{remote}')
+        try:
+            with ZipFile(self.folder) as archive: raw = _read_member(archive,remote)
+        except BadZipFile as error:
+            raise SnapshotIntegrityError(f'资料ZIP损坏或格式错误：{self.folder.name}') from error
         if hashlib.sha256(raw).hexdigest()!=record['sha256']:
-            raise ValueError(f'资料SHA256不符：{remote}')
-        validate_csv_size(raw,item['size'],remote)
+            raise SnapshotIntegrityError(f'资料SHA256不符：{remote}')
+        try:
+            validate_csv_size(raw,item['size'],remote)
+        except (ValueError,TypeError) as error:
+            raise SnapshotIntegrityError(f'资料内容或大小校验不符：{remote}（{error}）') from error
         return raw
 
 
@@ -51,7 +140,9 @@ def open_snapshot(data_dir,as_of):
     day = date_key(as_of)
     path = Path(data_dir).resolve()/(day+'.zip')
     if not path.is_file(): raise FileNotFoundError(f'缺少{day}网站资料')
-    return WebsiteSnapshot(path,day)
+    snapshot = WebsiteSnapshot(path,day)
+    snapshot.include_manual_ccx()
+    return snapshot
 
 
 def update_website(as_of,data_dir,*,session=None,site=SITE):
@@ -91,12 +182,27 @@ def update_website(as_of,data_dir,*,session=None,site=SITE):
 
 
 def ensure_snapshot(data_dir,as_of,*,refresh=False):
-    path = Path(data_dir)/(date_key(as_of)+'.zip')
+    day = date_key(as_of)
+    path = Path(data_dir).resolve()/(day+'.zip')
     if refresh or not path.exists():
-        return update_website(as_of,data_dir)
-    snapshot = open_snapshot(data_dir,as_of)
-    selected = discover_indices(snapshot.directory,as_of,required_providers=(),exclude_stale=True)
-    # 旧程序已保存网站目录，但可能未下载新支持的供应商清单。
-    if any(item['path'] not in snapshot.records for item in selected.values()):
-        return update_website(as_of,data_dir)
+        return update_website(day,data_dir)
+    try:
+        snapshot = open_snapshot(data_dir,day)
+        # 校验当前受支持、不过期的全部必要清单，包括实际CSV及SHA。
+        # 旧程序保存过目录却未下载新供应商清单，也会触发自动重建。
+        selected = discover_indices(snapshot.directory,day,required_providers=(),exclude_stale=True)
+        for item in selected.values():
+            snapshot.read(item)
+    except SnapshotIntegrityError as error:
+        warnings.warn(f'{path.name}网站缓存校验不通过：{error}；正在尝试重新获取同日资料。',
+                      RuntimeWarning,stacklevel=2)
+        try:
+            return update_website(day,data_dir)
+        except Exception as refresh_error:
+            # 更新使用临时ZIP校验后原子替换；网络失败时不删除旧文件，也不使用坏缓存。
+            raise SnapshotIntegrityError(
+                f'{path.name}网站缓存不可用：{error}。自动重新获取失败：{refresh_error}。'
+                f'请将可联网电脑生成的完整同日ZIP复制到 {path.parent}，覆盖 {path.name} 后重跑；'
+                '不要解压或重新打包。'
+            ) from refresh_error
     return snapshot

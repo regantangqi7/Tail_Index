@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs,urlsplit
 from zipfile import ZipFile,ZIP_DEFLATED
-from tail_index.website import open_snapshot,update_website
+from tail_index.website import ensure_snapshot,open_snapshot,update_website
 def source(folder, name):
     raw = b'column,value\nA,1\n'
     return dict(dir=folder, name=name, path=folder+'/'+name, date='20261023', size=len(raw)), raw
@@ -145,3 +145,108 @@ class WebsiteTests(unittest.TestCase):
             with ZipFile(saved.folder,'w',ZIP_DEFLATED) as z:
                 for name,raw in content.items():z.writestr(name,raw)
             with self.assertRaisesRegex(ValueError,'SHA256'):saved.read(item)
+
+
+    def test_valid_snapshot_is_reused_offline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            saved = update_website('20261026',folder,session=Session())
+            with patch('tail_index.website.login_website') as login:
+                current = ensure_snapshot(folder,'20261026')
+            login.assert_not_called()
+            self.assertEqual(current.records,saved.records)
+
+    def test_invalid_snapshot_is_rebuilt_and_verified(self):
+        for scenario in ('missing_manifest','missing_directory','bad_zip','bad_manifest',
+                         'bad_directory_hash','missing_csv','modified_csv','wrong_date','duplicate_record'):
+            with self.subTest(scenario=scenario),tempfile.TemporaryDirectory() as folder:
+                session = Session()
+                saved = update_website('20261026',folder,session=session)
+                with ZipFile(saved.folder) as z:
+                    content = {name:z.read(name) for name in z.namelist()}
+                item = next(r for r in saved.directory['files'] if r['path'] in saved.records)
+                if scenario == 'missing_manifest':
+                    del content['manifest.json']
+                elif scenario == 'missing_directory':
+                    del content['indexdata_list.json']
+                elif scenario == 'bad_manifest':
+                    content['manifest.json'] = b'not json'
+                elif scenario == 'bad_directory_hash':
+                    content['indexdata_list.json'] += b' '
+                elif scenario == 'missing_csv':
+                    del content[item['path']]
+                elif scenario == 'modified_csv':
+                    content[item['path']] = b'column,value\nA,9\n'
+                elif scenario in ('wrong_date','duplicate_record'):
+                    manifest = json.loads(content['manifest.json'])
+                    if scenario == 'wrong_date':
+                        manifest['as_of'] = '20261025'
+                    else:
+                        manifest['files'].append(manifest['files'][0])
+                    content['manifest.json'] = json.dumps(manifest).encode()
+                if scenario == 'bad_zip':
+                    saved.folder.write_bytes(b'PK\x03\x04')
+                else:
+                    with ZipFile(saved.folder,'w',ZIP_DEFLATED) as z:
+                        for name,raw in content.items(): z.writestr(name,raw)
+                with patch('tail_index.website.login_website',return_value=session) as login:
+                    current = ensure_snapshot(folder,'20261026')
+                login.assert_called_once()
+                self.assertEqual(current.as_of,'20261026')
+                self.assertEqual(current.read(item),session.files[item['path']])
+                self.assertEqual(len(list(Path(folder).iterdir())),1)
+
+    def test_missing_manifest_offline_has_actionable_error_without_deleting_zip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'20261026.zip'
+            with ZipFile(path,'w',ZIP_DEFLATED) as z:
+                z.writestr('some.csv','A,1')
+            before = path.read_bytes()
+            with self.assertRaisesRegex(ValueError,'manifest.json'):
+                open_snapshot(folder,'20261026')
+            with patch('tail_index.website.login_website',side_effect=OSError('模拟网络故障')):
+                with self.assertRaisesRegex(ValueError,r'(?s)20261026.zip.*manifest.json.*模拟网络故障.*复制'):
+                    ensure_snapshot(folder,'20261026')
+            self.assertEqual(path.read_bytes(),before)
+            self.assertEqual(len(list(Path(folder).iterdir())),1)
+
+
+    def test_local_ccx_supplement_is_used_without_repacking_or_online_refresh(self):
+        from tail_index.index_reference import load_index_basket
+        from tail_index.indexdata import discover_indices
+        with tempfile.TemporaryDirectory() as folder:
+            saved = update_website('20261026',folder,session=Session())
+            before = saved.folder.read_bytes()
+            supplements = Path(folder)/'补充清单'
+            supplements.mkdir()
+            raw = '证券代码,证券简称,清单股数,调整后开盘参考价\nMU.O,美光科技,2,100\n'
+            manual = supplements/'CCX45597_指数计算清单_20261026.csv'
+            manual.write_text(raw,encoding='utf-8')
+            (supplements/'CCX45599_指数计算清单_20261025.csv').write_text(raw,encoding='utf-8')
+            with patch('tail_index.website.login_website') as login:
+                snap = ensure_snapshot(folder,'20261026')
+                available = discover_indices(snap.directory,'20261026',required_providers=(),exclude_stale=True)
+                self.assertEqual(set(available),{'A','B','CCX45597'})
+                basket,date,sources = load_index_basket('CCX45597','20261026',folder)
+            login.assert_not_called()
+            self.assertEqual(date,'20261026')
+            self.assertEqual(basket['证券代码'].tolist(),['MU UW Equity'])
+            self.assertEqual(sources[0]['资料来源'],'人工补充清单')
+            self.assertEqual(sources[0]['共享批次'],str(manual.resolve()))
+            self.assertEqual(saved.folder.read_bytes(),before)
+
+    def test_official_same_date_ccx_file_takes_precedence(self):
+        from tail_index.index_reference import load_index_basket
+        session=Session()
+        item,_=source('CCX/AugmentedData/csv/指数计算清单','CCX45597_指数计算清单_20261023.csv')
+        raw='证券代码,证券简称,清单股数,调整后开盘参考价\nMU.O,美光科技,2,100\n'.encode()
+        item['size']=len(raw)
+        session.directory['files'].append(item)
+        session.files[item['path']]=raw
+        with tempfile.TemporaryDirectory() as folder:
+            update_website('20261023',folder,session=session)
+            supplements=Path(folder)/'补充清单'
+            supplements.mkdir()
+            (supplements/item['name']).write_text(raw.decode().replace('2,100','9,100'),encoding='utf-8')
+            basket,_,sources=load_index_basket('CCX45597','20261023',folder)
+            self.assertEqual(basket['清单股数'].tolist(),[2])
+            self.assertEqual(sources[0]['资料来源'],'网站缓存')
