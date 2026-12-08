@@ -1,4 +1,5 @@
 from decimal import Decimal
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -70,6 +71,25 @@ class CloseAllocationTests(TestCase):
             self.reports(root, close_units=29)
             with self.assertRaisesRegex(ValueError,'合并平仓.*份数'):
                 api.reports(root,'20261208')
+
+    def test_transfer_preserves_origin_and_opening_cost_for_partial_close(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.reports(root, close_units=25)
+            config = root / '输入/合并平仓.json'
+            data = json.loads(config.read_text(encoding='utf-8'))
+            data['处理方式'] = '先转仓再平仓'
+            config.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+            report = api.reports(root,'20261208')
+            tables = build_holdings(report)
+            lot = tables['指数本金批次'].loc[lambda rows: rows['客户名称'].eq('甲') & rows['剩余份数'].gt(0)].iloc[0]
+            self.assertEqual((lot['指数代码'], lot['剩余份数'], lot['剩余名义本金USD']), ('CCX200', 5, 500))
+            origin = report.index_trades.loc[report.index_trades['合并平仓原代码'].eq('CCX100')].iloc[0]
+            self.assertEqual((origin['指数代码'], origin['日期'], origin['交易金额']),
+                             ('CCX200', pd.Timestamp('2026-12-01'), 1000))
+            self.assertEqual(set(report.stock_trades.loc[report.stock_trades['客户名称'].eq('甲'),'指数代码']), {'CCX200'})
+            quota, _ = load_quota_inventory(root,'20261208',['CCX200'])
+            self.assertEqual(quota.loc[quota['客户名称'].eq('甲'),'交易份数'].tolist(), [10,20,25])
 
     def test_rule_does_not_apply_to_reports_before_the_close(self):
         with TemporaryDirectory() as tmp:

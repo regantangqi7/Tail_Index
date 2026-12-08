@@ -14,8 +14,8 @@ CCX_CAP_CNY = Decimal('3000000000')
 
 def load_quota_inventory(root, as_of, codes, *, report_dir=''):
     from .close_allocation import allocation_source, read_close_allocation, split_index_close
-    from .reports import load_index_reports,execution_rows_for_day,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups,parse_index_remark
-    from .reports import match_basis, number
+    from .reports import load_index_reports,merged_execution_rows,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups,parse_index_remark
+    from .reports import confirmed_swap, match_basis, number, read_match_confirmations
     folder=Path(report_dir or '输入/成交回报')
     if not folder.is_absolute(): folder=Path(root)/folder
     alias_path=Path(root)/'输入/客户映射.json'
@@ -28,36 +28,43 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
     else:
         rule = None
     trades,sources=load_index_reports(folder,as_of,codes,aliases=aliases)
+    confirmations, confirmation_sources = read_match_confirmations(root)
+    if confirmation_sources:
+        sources = pd.concat([sources, pd.DataFrame(confirmation_sources)], ignore_index=True)
     # 看到新的指数股票成交却没有对应隔夜记录时，不能悄悄沿用旧库存。
+    raw_days = {}
     for path in sorted(folder.glob('*境外现货委托明细*.xlsx')):
         if path.name.startswith('~$'): continue
         match=re.search(r'(\d{8})',path.stem)
         if not match: raise ValueError(f'{path.name}文件名缺少业务日期')
         date=day(match[1])
         if date>as_of: continue
-        digest=sha256(path)
-        detail_rows,other_days = execution_rows_for_day(path,date)
+        raw_days.setdefault(date, []).append((path, sha256(path)))
+    for date, day_files in sorted(raw_days.items()):
+        path = day_files[0][0]
+        detail_rows,other_days = merged_execution_rows([file for file, _ in day_files],date)
         day_trades = trades.loc[trades['日期'].eq(pd.Timestamp(date))]
         correction_codes = set()
         spot_amounts = {}
         for n,row in detail_rows:
+            label = f'{row["源文件"]}!{n}'
             code=str(row.get('备注') or '').strip().split('_',1)[0].strip().upper()
             if code not in codes: continue
             parsed=parse_index_remark(row.get('备注'))
-            if parsed is None: raise ValueError(f'{path.name}!{n}指数备注格式无效：{row.get("备注")}')
+            if parsed is None: raise ValueError(f'{label}指数备注格式无效：{row.get("备注")}')
             _,_,hint=parsed
             try: qty=Decimal(str(row.get('成交数量')))
-            except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{path.name}!{n}成交数量无效') from exc
-            if not qty.is_finite() or qty<0: raise ValueError(f'{path.name}!{n}成交数量无效')
+            except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{label}成交数量无效') from exc
+            if not qty.is_finite() or qty<0: raise ValueError(f'{label}成交数量无效')
             if not qty:
                 try: amount=Decimal(str(row.get('成交金额')))
-                except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{path.name}!{n}成交金额无效') from exc
-                if not amount.is_finite() or amount!=0: raise ValueError(f'{path.name}!{n}零成交数量不能带有成交金额')
+                except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{label}成交金额无效') from exc
+                if not amount.is_finite() or amount!=0: raise ValueError(f'{label}零成交数量不能带有成交金额')
                 continue
-            execution_dates(row,date,f'{path.name}!{n}')
+            execution_dates(row,date,label)
             direction=str(row.get('委托方向')).strip()
             key = (code, direction)
-            spot_amounts[key] = spot_amounts.get(key, Decimal(0)) + number(row.get('成交金额'), f'{path.name}!{n}/成交金额')
+            spot_amounts[key] = spot_amounts.get(key, Decimal(0)) + number(row.get('成交金额'), f'{label}/成交金额')
             registered = day_trades.loc[day_trades['指数代码'].eq(code)]
             if registered.empty:
                 raise ValueError(f'{date}/{code}原始明细有成交但正式回报尚未入库，请补充日间/隔夜回报')
@@ -80,11 +87,15 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
             registered = day_trades.loc[day_trades['指数代码'].eq(code) & day_trades['买卖方向'].eq(direction)]
             if len(registered) == 1:
                 swap = registered.iloc[0]
-                details = {'成交金额': swap['交易金额'], '数量': swap['交易份数'], '成交均价': swap['指数点位'], '币种': swap['币种']}
+                details = confirmed_swap({
+                    '成交金额':swap['交易金额'],'数量':swap['交易份数'],'成交均价':swap['指数点位'],'币种':swap['币种'],
+                    '源文件':swap['源文件'],'源行':swap['源行'],'代码':code,'交易方向':direction,'交易对手':swap['原交易对手'],
+                    '成交时段':swap['成交时段'],
+                }, confirmations)
                 if not match_basis(amount, details, code, allow_hedge_variance=True):
                     reason = f'{date} {direction}现货合计{amount:,.2f}、正式回报{swap["交易金额"]:,.2f} {swap["币种"]}'
                     issue = {'业务日期': date, '指数代码': code, '类型': '额度库存金额核对', '额度核对提示': reason,
-                             '源文件': path.name, 'SHA256': digest, '对应正式回报': swap['源文件'], '对应源行': swap['源行']}
+                             '源文件': '、'.join(file.name for file, _ in day_files), '对应正式回报': swap['源文件'], '对应源行': swap['源行']}
                     sources = pd.concat([sources, pd.DataFrame([issue])], ignore_index=True)
         for code in sorted(correction_codes):
             matching_rows = [(n, row) for n, row in detail_rows
@@ -94,13 +105,16 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
                 '指数代码':'代码','买卖方向':'交易方向','交易份数':'数量',
                 '指数点位':'成交均价','交易金额':'成交金额','客户名称':'交易对手',
             })
-            relevant=registered.set_index(['源文件','源行'],drop=False).to_dict('index')
+            relevant={key:confirmed_swap(dict(row, 交易对手=row['原交易对手']), confirmations)
+                      for key,row in registered.set_index(['源文件','源行'],drop=False).to_dict('index').items()}
             matched=raw_inventory_groups(stock,relevant,aliases,date)
             if set(relevant)!={n for _,_,n in matched}:
                 raise ValueError(f'{date}/{code}存在未配对正式回报，请核对客户及成交备注')
-        if sha256(path)!=digest: raise ValueError(f'读取期间回报已变化：{path.name}')
+        for file,digest in day_files:
+            if sha256(file)!=digest: raise ValueError(f'读取期间回报已变化：{file.name}')
         sources=pd.concat([sources,pd.DataFrame([{'业务日期':date,'类型':'成交完整性检查（不作库存成本）',
-            '源文件':path.name,'SHA256':digest,'读取状态':f'已核对日间/隔夜正式记录、备注客户及同备注反向对冲；跨日未采用{len(other_days)}行'}])],ignore_index=True)
+            '源文件':file.name,'SHA256':digest,'读取状态':f'已核对并合并同日现货文件；跨日或重复未采用{len(other_days)}行'}
+            for file,digest in day_files])],ignore_index=True)
     if alias_path.exists():
         sources=pd.concat([sources,pd.DataFrame([{'类型':'客户映射','源文件':alias_path.name,
             'SHA256':sha256(alias_path)}])],ignore_index=True)

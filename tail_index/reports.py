@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
+import json
 import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -55,6 +56,37 @@ def day(value):
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def read_match_confirmations(root):
+    path = Path(root) / '输入/回报配对确认.json'
+    if not path.is_file():
+        return {}, []
+    raw = path.read_bytes()
+    records = json.loads(raw.decode('utf-8-sig'))
+    confirmations = {}
+    for record in records:
+        key = record['互换源文件'], int(record['互换源行'])
+        if key in confirmations:
+            raise ValueError(f'重复的回报配对确认：{key}')
+        confirmations[key] = record
+    return confirmations, [{'类型':'人工确认回报配对','源文件':path.name,'SHA256':hashlib.sha256(raw).hexdigest(),
+                            '读取状态':f'仅对明确确认且文件、行和数量金额均一致的{len(confirmations)}笔有效'}]
+
+
+def confirmed_swap(row, confirmations):
+    key = row['源文件'], row['源行']
+    record = confirmations.get(key)
+    if record is None:
+        return row
+    label = f'{key[0]}!{key[1]}'
+    if (str(row['代码']).strip().upper().removesuffix(' INDEX') != record['指数代码']
+            or str(row['交易对手']).strip() != record['交易对手']
+            or row['币种'] != record['币种'] or row['交易方向'] != record['方向']
+            or number(row['数量'], label) != number(record['份数'], label)
+            or abs(number(row['成交金额'], label) - number(record['互换金额'], label)) > Decimal('.000001')):
+        raise ValueError(f'{label}正式回报已变化，与人工配对确认不一致')
+    return dict(row, 已确认股票金额=number(record['股票金额'], label))
 
 
 def rows(path, sheet=None, *, required_columns=None):
@@ -183,6 +215,53 @@ def execution_rows_for_day(path, business_day):
     return selected,pd.DataFrame(audit)
 
 
+def merged_execution_rows(paths, business_day):
+    """同日分批导出的成交按委托序号合并，逐行保留原始来源。"""
+    timestamp_fields = {f'{prefix}成交{part}' for prefix in ('首次', '末次') for part in ('日期', '时间')}
+    numeric_fields = {'委托数量', '成交数量', '成交金额'}
+    fields = sorted(RAW_REQUIRED | timestamp_fields | {'组合编号', '组合名称', '资金账号', '通道机构名称'})
+
+    def value(row, field):
+        raw = str(row.get(field) if row.get(field) is not None else '').strip()
+        if field in numeric_fields and raw:
+            try:
+                amount = Decimal(raw.replace(',', ''))
+                if amount.is_finite():
+                    return amount
+            except InvalidOperation:
+                pass
+        return raw
+
+    seen, merged, audits, duplicates = {}, [], [], []
+    for path in paths:
+        records, other_days = execution_rows_for_day(path, business_day)
+        if not other_days.empty:
+            audits.append(other_days)
+        orders_in_file = set()
+        for line, row in records:
+            identifier = str(row.get('委托序号') or '').strip()
+            if identifier and identifier not in orders_in_file and identifier in seen:
+                prior_file, prior_line, prior_row = seen[identifier]
+                changed = [field for field in fields if value(row, field) != value(prior_row, field)]
+                if changed:
+                    raise ValueError(f'{business_day}委托序号{identifier}的回报冲突：'
+                                     f'{prior_file}!{prior_line} 与 {path.name}!{line} 的{"、".join(changed)}不同')
+                duplicates.append({
+                    '源文件':path.name,'源行':line,'委托序号':identifier,'备注':row.get('备注'),
+                    '证券代码':row.get('证券代码'),'币种':row.get('币种'),'成交数量':row.get('成交数量'),
+                    '成交金额':row.get('成交金额'),'读取状态':f'未采用：同日重复委托，采用{prior_file}!{prior_line}',
+                })
+            else:
+                merged.append((line, dict(row, 源文件=path.name)))
+                if identifier:
+                    seen.setdefault(identifier, (path.name, line, row))
+            if identifier:
+                orders_in_file.add(identifier)
+    if duplicates:
+        audits.append(pd.DataFrame(duplicates))
+    return merged, pd.concat(audits, ignore_index=True) if audits else pd.DataFrame()
+
+
 def parse_index_remark(value):
     """Support CODE, CODE_batch and CODE_batch_customer; preserve customer spelling."""
     parts = str(value or '').strip().split('_',2)
@@ -282,12 +361,13 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD', *, sourc
         return value
     records = rows(path) if source_rows is None else source_rows
     for n,row in records:
-        label=f'{path.name}!{n}'
+        source_name = row.get('源文件', path.name)
+        label=f'{source_name}!{n}'
         if not required.issubset(row): raise ValueError(f'{label}缺少原始委托明细字段：{sorted(required-set(row))}')
         original_remark=str(row.get('备注') or '').strip()
         parsed=parse_index_remark(original_remark)
         code,remark,hint=parsed if parsed else (None,original_remark,'')
-        record={'源文件':path.name,'源行':n,'备注':row.get('备注'),'证券代码':row['证券代码'],
+        record={'源文件':source_name,'源行':n,'备注':row.get('备注'),'证券代码':row['证券代码'],
                 '委托序号':row['委托序号'],'成交数量':row['成交数量'],'成交金额':row['成交金额'],'币种':row['币种']}
         if code not in codes:
             prefix=original_remark.split('_',1)[0].strip().upper()
@@ -327,7 +407,7 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD', *, sourc
         if qty>number(row['委托数量'],label+'委托数量'): raise ValueError(f'{label}成交数量超过委托数量')
         result.append({'日期':datetime.strptime(business_day,'%Y%m%d'),'指数代码':code,'备注':remark,'备注客户':hint,
             '买卖方向':direction,'证券代码':ticker,'交易数量':qty,'交易金额':amount,
-            '交易市场':market,'币种':native,'委托序号':identifier,'源文件':path.name,'源行':n,
+            '交易市场':market,'币种':native,'委托序号':identifier,'源文件':source_name,'源行':n,
             **{k:row[k] for k in ('组合编号','组合名称','资金账号','通道机构名称') if k in row},**dates})
         audit.append({**record,'读取状态':'已采用：当日实际成交'})
     columns=['日期','指数代码','备注','买卖方向','证券代码','交易数量','交易金额','交易市场','币种','委托序号','源文件','源行']
@@ -348,6 +428,8 @@ def match_basis(stock_amount, row, label, *, allow_hedge_variance=False):
     if stock_amount <= 0:
         return ''
     difference = stock_amount-number(row['成交金额'],label+'成交金额')
+    if row.get('已确认股票金额') == stock_amount:
+        return '人工确认该笔股票与互换对应，按两边原金额入库'
     if abs(difference)<=Decimal('.01'):
         return f'金额一致（差额不超过0.01 {row.get("币种","USD")}）'
     units = number(row['数量'],label+'数量')
@@ -506,15 +588,17 @@ def raw_inventory_groups(stock, relevant, aliases, label):
     return output
 
 
-def load_reports(folder, cutoff_date, *, aliases=None):
+def load_reports(folder, cutoff_date, *, aliases=None, confirmations=None):
     folder, cutoff = Path(folder), day(cutoff_date)
     aliases = {} if aliases is None else aliases
+    confirmations = confirmations or {}
     if not isinstance(aliases, dict) or not all(isinstance(k,str) and isinstance(v,str) and k.strip() and v.strip()
                                                for k,v in aliases.items()):
         raise ValueError('客户映射应为非空客户名称到库存客户名称的映射')
     if any(aliases.get(v,v) != v for v in aliases.values()):
         raise ValueError('客户映射不可循环或多级引用')
     files, sources = {}, []
+    raw_files = {}
     for path in sorted(folder.glob('*.xlsx')):
         if path.name.startswith('~$'): continue
         kind = ('股票' if '定制指数成交回报' in path.stem else
@@ -528,6 +612,12 @@ def load_reports(folder, cutoff_date, *, aliases=None):
         if kind=='swap':kind=swap_file_kind(path)
         digest = sha256(path)
         key = (business_day,kind)
+        if kind == '原始股票':
+            raw_files.setdefault(business_day, []).append((path, digest))
+            files.setdefault(key, (path, digest))
+            sources.append({'业务日期':business_day,'类型':kind,'源文件':path.name,
+                            'SHA256':digest,'读取状态':'已读取，按同日委托序号核对'})
+            continue
         if key in files and files[key][1] != digest:
             raise ValueError(f'{business_day}{kind}存在多份不同版本，请仅保留确认后的原始回报')
         duplicate = key in files
@@ -536,6 +626,7 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                         '读取状态':'相同副本，忽略' if duplicate else '已读取'})
     if not files: raise ValueError('截至指定日期没有配套成交回报，请放入输入/成交回报')
     indices, securities, checks, audits = [], [], [], []
+    adjustment_inputs = []
     for business_day in sorted({key[0] for key in files}):
         swap_files=[(kind,files[business_day,kind][0]) for kind in ('日间互换','互换') if (business_day,kind) in files]
         swap_data=[(key,r) for kind,path in swap_files for key,r in swap_rows(path,kind)]
@@ -550,7 +641,8 @@ def load_reports(folder, cutoff_date, *, aliases=None):
         legacy_day=None
         if (business_day,'原始股票') in files:
             candidate=files[business_day,'原始股票'][0]
-            raw,other_days=execution_rows_for_day(candidate,business_day)
+            raw,other_days=merged_execution_rows([path for path, _ in raw_files[business_day]],business_day)
+            adjustment_inputs.append((business_day, candidate, raw))
             notes={str(r.get('备注') or '').split('_',1)[0].strip().upper() for _,r in raw}
             relevant_codes={str(r['代码']).strip().upper().removesuffix(' INDEX') for _,r in swap_data if index_swap(r,notes)}
             relevant_codes.update(str(r.get('备注') or '').split('_',1)[0].strip().upper() for _,r in raw
@@ -605,8 +697,8 @@ def load_reports(folder, cutoff_date, *, aliases=None):
                 continue
             relevant_codes=set(stock['指数代码'])|{str(r['代码']).strip().upper().removesuffix(' INDEX') for _,r in swaps
                 if r['成交时段']=='日间' and index_swap(r,stock['指数代码'])}
-        relevant, used = dict(normalized_swaps([(n,row) for n,row in swaps
-            if str(row['代码']).strip().upper().removesuffix(' INDEX') in relevant_codes])), set()
+        relevant, used = {n:confirmed_swap(row,confirmations) for n,row in normalized_swaps([(n,row) for n,row in swaps
+            if str(row['代码']).strip().upper().removesuffix(' INDEX') in relevant_codes])}, set()
         assigned={}
         if is_raw:
             prepared=raw_inventory_groups(stock,relevant,aliases,business_day)
@@ -668,10 +760,15 @@ def load_reports(folder, cutoff_date, *, aliases=None):
             indices.append(dict(zip(INDEX_COLUMNS,[group.iloc[0]['日期'],client,name,code,direction,qty,swap_amount,price,identifier]),
                                 源文件=row['源文件'],源行=row['源行'],备注=remark,原交易对手=str(row['交易对手']).strip(),
                                 原交易方向=row['原交易方向'],币种=currency,成交时段=row['成交时段']))
+            repeated_lines = set(group.loc[group['源行'].duplicated(keep=False),'源行'])
             for _,r in group.iterrows():
+                source_name = r['源文件']
+                suffix = '-R' + str(r['源行'])
+                if r['源行'] in repeated_lines:
+                    suffix += '-' + hashlib.sha256(source_name.encode()).hexdigest()[:12]
                 securities.append(dict(zip(STOCK_COLUMNS,[r['日期'],client,name,code,r['证券代码'],r['买卖方向'],
-                    r['交易数量'],r['交易金额']/r['交易数量'],r['交易金额'],identifier+'-R'+str(r['源行']),identifier]),
-                    源文件=stock_path.name,源行=int(r['源行']),备注=r['备注'],币种=currency,
+                    r['交易数量'],r['交易金额']/r['交易数量'],r['交易金额'],identifier+suffix,identifier]),
+                    源文件=source_name,源行=int(r['源行']),备注=r['备注'],币种=currency,
                     **{k:r[k] for k in r.index if k in {'交易日','日期依据','市场时区','交易市场','组合编号','组合名称','资金账号','通道机构名称','备注客户'} or k.endswith(('_北京时间','_市场'))}))
             native_amounts={'股票金额':amount,'互换金额':swap_amount,'金额差额':amount-swap_amount,
                 '股票买入金额':sum(group.loc[group['买卖方向'].eq('买入'),'交易金额'],Decimal(0)),
@@ -693,7 +790,7 @@ def load_reports(folder, cutoff_date, *, aliases=None):
         unmatched = set(relevant)-used
         if unmatched: raise ValueError(f'{swap_label}相关指数存在未配对互换行{sorted(unmatched)}，检查缺少股票成交或重复互换')
     from .hedge_adjustments import load_adjustments
-    adjustments=load_adjustments([(d,path) for (d,kind),(path,_) in files.items() if kind=='原始股票'])
+    adjustments=load_adjustments(adjustment_inputs)
     raw_audit=pd.concat(audits,ignore_index=True) if audits else pd.DataFrame()
     if not adjustments.empty and not raw_audit.empty:
         adopted=set(zip(adjustments['源文件'],adjustments['源行']))
@@ -701,6 +798,9 @@ def load_reports(folder, cutoff_date, *, aliases=None):
         raw_audit.loc[selected,'读取状态']='已采用：独立调整，未分配客户/指数'
     for key,(path,digest) in files.items():
         if sha256(path) != digest: raise ValueError(f'读取期间回报已变化：{path.name}，请重新运行')
+    for day_files in raw_files.values():
+        for path,digest in day_files[1:]:
+            if sha256(path) != digest: raise ValueError(f'读取期间回报已变化：{path.name}，请重新运行')
     if not indices: raise ValueError('截至指定日没有历史指数成交记录，无法从回报确认初始库存；请补充历史回报')
     return Reports(check_trade_currencies(pd.DataFrame(indices)),check_trade_currencies(pd.DataFrame(securities)),pd.DataFrame(checks),pd.DataFrame(sources),
                    raw_audit,adjustments)

@@ -75,17 +75,16 @@ def validate_migrations(frame):
 
 
 def load_adjustments(files):
-    from .reports import execution_rows_for_day,raw_execution_rows
+    from .reports import raw_execution_rows
     frames=[]
-    for date,path in files:
-        rows,_=execution_rows_for_day(path,date)
+    for date,path,rows in files:
         tagged=[(n,r) for n,r in rows if str(r.get('备注') or '').strip() in TAGS]
         if not tagged: continue
         transformed=[(n,dict(r,备注='ADJUSTMENT_1')) for n,r in tagged]
         frame,_=raw_execution_rows(path,date,['ADJUSTMENT'],currency='AUTO',source_rows=transformed)
         if frame.empty:continue
-        originals={n:r for n,r in tagged}
-        frame['备注']=[str(originals[n]['备注']).strip() for n in frame['源行']]
+        originals={(r['源文件'], n):r for n,r in tagged}
+        frame['备注']=[str(originals[f,n]['备注']).strip() for f,n in zip(frame['源文件'],frame['源行'])]
         frame['调整类型']=frame['备注'].map(TAGS)
         frame['归属状态']='未分配客户/指数，仅纳入业务汇总'
         frame=frame.drop(columns=['指数代码'])

@@ -20,6 +20,7 @@ class CloseAllocation:
     reported: str
     original: str
     digest: str
+    mode: str = '拆分平仓'
 
     @property
     def codes(self):
@@ -38,7 +39,10 @@ def read_close_allocation(root):
     original = record['另一原代码'].strip().upper()
     if not client or reported == original or not all(re.fullmatch(r'[A-Z0-9]+', c) for c in (reported, original)):
         raise ValueError('合并平仓须填写一名客户和两个不同的完整原指数代码')
-    return CloseAllocation(date, client, reported, original, sha256(raw).hexdigest())
+    mode = record.get('处理方式', '拆分平仓')
+    if mode not in {'拆分平仓', '先转仓再平仓'}:
+        raise ValueError('合并平仓处理方式无效')
+    return CloseAllocation(date, client, reported, original, sha256(raw).hexdigest(), mode)
 
 
 def _scope(trades, rule):
@@ -70,11 +74,18 @@ def split_index_close(trades, rule):
     units = {code: _net(prior.loc[prior['指数代码'].eq(code)], '交易份数')
              for code in (rule.original, rule.reported)}
     total = sum(units.values())
-    if any(q <= 0 or q != q.to_integral_value() for q in units.values()) or total != row['交易份数']:
+    quantity = row['交易份数']
+    allowed_quantity = total == quantity if rule.mode == '拆分平仓' else quantity <= total
+    if any(q <= 0 or q != q.to_integral_value() for q in units.values()) or not allowed_quantity:
         raise ValueError(f'{label}份数不符：原代码可核销份数{units}，正式回报{row["交易份数"]}份')
     if not prior['币种'].eq(row['币种']).all():
         raise ValueError(f'{label}原库存与回报币种不同')
     names = prior.drop_duplicates('指数代码', keep='last').set_index('指数代码')['指数名称'].to_dict()
+    if rule.mode == '先转仓再平仓':
+        source_lots = prior.loc[prior['指数代码'].eq(rule.original)]
+        if not source_lots['买卖方向'].eq('买入').all():
+            raise ValueError(f'{label}另一原代码存在历史卖出，需明确剩余批次后才能转仓')
+        return _reclassify(trades, trades.index.isin(source_lots.index), rule, names), (row, units, names)
     identifier = row['指数流水编号']
     amounts = {rule.original: row['交易金额'] * units[rule.original] / total}
     amounts[rule.reported] = row['交易金额'] - amounts[rule.original]
@@ -87,6 +98,15 @@ def split_index_close(trades, rule):
     parts = pd.DataFrame(pieces, index=[closing.index[0]] * len(pieces))
     combined = pd.concat([trades.drop(index=closing.index), parts]).sort_index(kind='stable')
     return combined.reset_index(drop=True), (row, units, names)
+
+
+def _reclassify(trades, selected, rule, names):
+    # 只有仍未核销的原始开仓改库存归属，沿用原日期、批次、原金额及源行。
+    output = trades.copy()
+    output.loc[selected, '合并平仓原代码'] = rule.original
+    output.loc[selected, '指数代码'] = rule.reported
+    output.loc[selected, '指数名称'] = names[rule.reported]
+    return output
 
 
 def _split_stock_close(stocks, rule, row, names):
@@ -134,9 +154,15 @@ def _split_stock_close(stocks, rule, row, names):
 
 def allocation_source(rule, allocation):
     row, units, _ = allocation
-    return {'业务日期': rule.date, '类型': '一次性合并平仓拆分', '源文件': '合并平仓.json', 'SHA256': rule.digest,
-            '读取状态': f'{rule.client} {row["源文件"]} 第{row["源行"]}行 {rule.reported} → '
-                        + '、'.join(f'{code} {units[code]}份' for code in units)}
+    source = f'{rule.client} {row["源文件"]} 第{row["源行"]}行'
+    if rule.mode == '先转仓再平仓':
+        status = (f'{source}：{rule.original} {units[rule.original]}份按原日期和金额转入{rule.reported}，'
+                  f'平仓{row["交易份数"]}份，剩余{sum(units.values())-row["交易份数"]}份')
+        kind = '一次性合并库存转仓'
+    else:
+        status = f'{source} {rule.reported} → ' + '、'.join(f'{code} {units[code]}份' for code in units)
+        kind = '一次性合并平仓拆分'
+    return {'业务日期': rule.date, '类型': kind, '源文件': '合并平仓.json', 'SHA256': rule.digest, '读取状态': status}
 
 
 def apply_close_allocation(data, rule):
@@ -144,6 +170,10 @@ def apply_close_allocation(data, rule):
     if allocation is None:
         return data
     row, _, names = allocation
-    stocks = _split_stock_close(data.stock_trades, rule, row, names)
+    if rule.mode == '先转仓再平仓':
+        positions = trades.loc[trades['合并平仓原代码'].eq(rule.original), '指数流水编号']
+        stocks = _reclassify(data.stock_trades, data.stock_trades['指数流水编号'].isin(positions), rule, names)
+    else:
+        stocks = _split_stock_close(data.stock_trades, rule, row, names)
     sources = pd.concat([data.sources, pd.DataFrame([allocation_source(rule, allocation)])], ignore_index=True)
     return replace(data, index_trades=trades, stock_trades=stocks, sources=sources)
