@@ -13,12 +13,20 @@ CCX_CAP_CNY = Decimal('3000000000')
 
 
 def load_quota_inventory(root, as_of, codes, *, report_dir=''):
+    from .close_allocation import allocation_source, read_close_allocation, split_index_close
     from .reports import load_index_reports,execution_rows_for_day,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups,parse_index_remark
     from .reports import match_basis, number
     folder=Path(report_dir or '输入/成交回报')
     if not folder.is_absolute(): folder=Path(root)/folder
     alias_path=Path(root)/'输入/客户映射.json'
     aliases=json.loads(alias_path.read_text(encoding='utf-8')) if alias_path.exists() else {}
+    requested = set(codes)
+    codes = requested
+    rule = read_close_allocation(root)
+    if rule is not None and requested & rule.codes and rule.date <= day(as_of):
+        codes = requested | rule.codes
+    else:
+        rule = None
     trades,sources=load_index_reports(folder,as_of,codes,aliases=aliases)
     # 看到新的指数股票成交却没有对应隔夜记录时，不能悄悄沿用旧库存。
     for path in sorted(folder.glob('*境外现货委托明细*.xlsx')):
@@ -96,7 +104,10 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
     if alias_path.exists():
         sources=pd.concat([sources,pd.DataFrame([{'类型':'客户映射','源文件':alias_path.name,
             'SHA256':sha256(alias_path)}])],ignore_index=True)
-    return trades,sources
+    trades, allocation = split_index_close(trades, rule)
+    if allocation is not None:
+        sources = pd.concat([sources, pd.DataFrame([allocation_source(rule, allocation)])], ignore_index=True)
+    return trades.loc[trades['指数代码'].isin(requested)].reset_index(drop=True), sources
 
 
 def remaining_index_costs(trades, usd_cny, *, hkd_cny=None):

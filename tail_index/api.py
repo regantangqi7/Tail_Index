@@ -36,13 +36,15 @@ def resolve(root,value,default):
 
 
 def reports(root,as_of,report_dir=''):
+    from .close_allocation import apply_close_allocation, read_close_allocation
+
     aliases_path = Path(root)/'输入/客户映射.json'
     aliases = json.loads(aliases_path.read_text(encoding='utf-8')) if aliases_path.exists() else {}
     result = load_reports(resolve(root,report_dir,'输入/成交回报'),as_of,aliases=aliases)
     if aliases_path.exists():
         result.sources = pd.concat([result.sources,pd.DataFrame([{'业务日期':'','类型':'客户映射',
             '源文件':aliases_path.name,'SHA256':sha256(aliases_path),'读取状态':json.dumps(aliases,ensure_ascii=False)}])],ignore_index=True)
-    return result
+    return apply_close_allocation(result, read_close_allocation(root))
 
 
 def finish(root,stem,tables,message,output_dir=''):
