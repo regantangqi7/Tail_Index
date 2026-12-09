@@ -418,12 +418,13 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD', *, sourc
 
 
 def match_basis(stock_amount, row, label, *, allow_hedge_variance=False):
-    """金额仅作有界配对依据；不能用股票金额改写互换份数或金额。
+    """用金额辅助配对，保留股票和互换各自的原金额。
 
     新订单向下取整，允许股票金额比互换金额多不足一份；已存在的四舍五入
     成交也可比互换金额少至多半份。仅整数互换数量可使用该规则，且必须唯一。
     原始明细同指数同方向（全部备注明确客户时，按客户独立匹配）仅有一行隔夜成交时，额外允许有界的对冲份数差异；
     回报金额除隔夜点位的取整差最多2份、金额差最多5bp，原始差额小于2.5份。
+    港元日间成交已唯一归属时允许按两边原金额入库，差额交由交易员复核。
     """
     if stock_amount <= 0:
         return ''
@@ -442,11 +443,9 @@ def match_basis(stock_amount, row, label, *, allow_hedge_variance=False):
         if (abs(implied-units)<=2 and abs(difference)/price<Decimal('2.5')
                 and abs(difference)<=number(row['成交金额'],label+'成交金额')*Decimal('.0005')):
             return '对冲份数差异匹配（唯一隔夜行；整数差不超过2份且金额差不超过5bp；按隔夜入库，核查对冲调整）'
-    # 港股每手数量约束可产生比美股份数取整更大的偏差，仅明确唯一
-    # 的同原币日间成交才可进入此路径；正式指数份数不重算。
+    # 原始现货和日间互换的客户、指数、币种、方向仍须由调用方核对。
     if allow_hedge_variance and row.get('币种')=='HKD' and row.get('成交时段')=='日间':
-        if abs(difference)<=number(row['成交金额'],label+'成交金额')*Decimal('.005'):
-            return '港股日间对冲金额差异匹配（唯一互换行；差额不超过0.5%；保留原币金额，须核查对冲股数）'
+        return '港股日间唯一配对，按两边原币金额入库，差额由交易员复核'
     return ''
 
 

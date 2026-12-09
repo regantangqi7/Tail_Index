@@ -60,11 +60,26 @@ class HKReportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'币种'):load_reports(p,self.day)
             with self.assertRaisesRegex(ValueError,'币种'):load_index_reports(p,self.day,['CCX45544'])
 
-    def test_missing_day_duplicate_day_and_excessive_variance_stop(self):
-        for params in [dict(daytime=False),dict(duplicate_day=True),dict(amount=101000),dict(second_client=True)]:
+    def test_missing_or_ambiguous_day_swap_stops(self):
+        for params in [dict(daytime=False),dict(duplicate_day=True),dict(second_client=True)]:
             with self.subTest(params=params),tempfile.TemporaryDirectory() as t:
                 p=Path(t);self.fixture(p,**params)
                 with self.assertRaises(ValueError):load_reports(p,self.day)
+
+    def test_unique_day_swap_preserves_large_amount_difference_for_dealer_review(self):
+        for amount in (97038, 103500):
+            with self.subTest(amount=amount),tempfile.TemporaryDirectory() as t:
+                p=Path(t);self.fixture(p,amount=amount,multiple_batch=True)
+                result=load_reports(p,self.day)
+                hk=result.checks.set_index('指数代码').loc['CCX45544']
+                self.assertEqual(hk['股票金额_原币'],D(amount))
+                self.assertEqual(hk['互换金额_原币'],D('100000'))
+                self.assertEqual(hk['金额差额_原币'],D(amount-100000))
+                self.assertIn('港股日间',hk['匹配依据'])
+                stock=result.stock_trades.loc[result.stock_trades['指数代码'].eq('CCX45544')]
+                self.assertEqual(stock['交易数量'].tolist(),[100,100])
+                trades,_=load_quota_inventory(p,self.day,['CCX45544','NU123'],report_dir=p)
+                self.assertEqual(trades.set_index('指数代码').loc['CCX45544','交易份数'],D('1000'))
 
     def test_quota_requires_hkd_day_swap_even_when_night_exists(self):
         with tempfile.TemporaryDirectory() as t:
