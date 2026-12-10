@@ -11,8 +11,11 @@ MSCI_CAP_CNY = Decimal('1500000000')
 SOLACTIVE_CAP_CNY = Decimal('3000000000')
 CCX_CAP_CNY = Decimal('3000000000')
 
+MARKET_QUOTE_CURRENCIES = {'US':'USD', 'HK':'HKD', 'JP':'JPY', 'KR':'KRW'}
+QUOTA_CURRENCIES = frozenset(MARKET_QUOTE_CURRENCIES.values())
 
-def load_quota_inventory(root, as_of, codes, *, report_dir=''):
+
+def load_quota_inventory(root, as_of, codes, *, report_dir='', component_currencies=None):
     from .close_allocation import allocation_source, read_close_allocation, split_index_close
     from .reports import load_index_reports,merged_execution_rows,day,sha256,execution_dates,raw_execution_rows,raw_inventory_groups,parse_index_remark
     from .reports import confirmed_swap, match_basis, number, read_match_confirmations
@@ -27,7 +30,11 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
         codes = requested | rule.codes
     else:
         rule = None
-    trades,sources=load_index_reports(folder,as_of,codes,aliases=aliases)
+    component_currencies = component_currencies or {}
+    explicit = {code for code,currencies in component_currencies.items()
+                if len(currencies)>1 or currencies & {'JPY','KRW'}}
+    trades,sources=load_index_reports(folder,as_of,codes,aliases=aliases,allowed_currencies=QUOTA_CURRENCIES,
+                                     explicit_currency_codes=explicit)
     confirmations, confirmation_sources = read_match_confirmations(root)
     if confirmation_sources:
         sources = pd.concat([sources, pd.DataFrame(confirmation_sources)], ignore_index=True)
@@ -45,6 +52,7 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
         detail_rows,other_days = merged_execution_rows([file for file, _ in day_files],date)
         day_trades = trades.loc[trades['日期'].eq(pd.Timestamp(date))]
         correction_codes = set()
+        mixed_codes = set()
         spot_amounts = {}
         for n,row in detail_rows:
             label = f'{row["源文件"]}!{n}'
@@ -61,14 +69,25 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
                 except (InvalidOperation,ValueError,TypeError) as exc: raise ValueError(f'{label}成交金额无效') from exc
                 if not amount.is_finite() or amount!=0: raise ValueError(f'{label}零成交数量不能带有成交金额')
                 continue
+            allowed = component_currencies.get(code, ())
+            currency=str(row.get('币种') or '').strip().upper()
+            if len(allowed)>1 or currency in {'JPY','KRW'}:
+                market = GAMS_MARKETS.get(str(row.get('交易市场') or '').strip())
+                if (allowed and currency not in allowed) or currency != MARKET_QUOTE_CURRENCIES.get(market):
+                    raise ValueError(f'{label}/{code}现货币种与交易市场或成分清单不符')
             execution_dates(row,date,label)
             direction=str(row.get('委托方向')).strip()
-            key = (code, direction)
-            spot_amounts[key] = spot_amounts.get(key, Decimal(0)) + number(row.get('成交金额'), f'{label}/成交金额')
+            if direction not in {'买入','卖出'}:
+                raise ValueError(f'{label}/{code}现货成交方向无效：{direction}')
+            amount = number(row.get('成交金额'), f'{label}/成交金额')
             registered = day_trades.loc[day_trades['指数代码'].eq(code)]
             if registered.empty:
                 raise ValueError(f'{date}/{code}原始明细有成交但正式回报尚未入库，请补充日间/隔夜回报')
-            currency=str(row.get('币种') or '').strip().upper()
+            if len(allowed)>1:
+                mixed_codes.add(code)
+                continue
+            key = (code, direction)
+            spot_amounts[key] = spot_amounts.get(key, Decimal(0)) + amount
             if not registered['币种'].eq(currency).all():
                 raise ValueError(f'{date}/{code}股票和互换成交币种不符，请核对日间/隔夜正式回报')
             if currency=='HKD' or hint or not registered['买卖方向'].eq(direction).any():
@@ -97,10 +116,11 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
                     issue = {'业务日期': date, '指数代码': code, '类型': '额度库存金额核对', '额度核对提示': reason,
                              '源文件': '、'.join(file.name for file, _ in day_files), '对应正式回报': swap['源文件'], '对应源行': swap['源行']}
                     sources = pd.concat([sources, pd.DataFrame([issue])], ignore_index=True)
-        for code in sorted(correction_codes):
+        for code in sorted(correction_codes - mixed_codes):
             matching_rows = [(n, row) for n, row in detail_rows
                              if str(row.get('备注') or '').strip().split('_',1)[0].strip().upper() == code]
-            stock, _ = raw_execution_rows(path,date,[code],currency='AUTO',source_rows=matching_rows)
+            stock, _ = raw_execution_rows(path,date,[code],currency='AUTO',source_rows=matching_rows,
+                                          allowed_currencies=QUOTA_CURRENCIES)
             registered = day_trades.loc[day_trades['指数代码'].eq(code)].rename(columns={
                 '指数代码':'代码','买卖方向':'交易方向','交易份数':'数量',
                 '指数点位':'成交均价','交易金额':'成交金额','客户名称':'交易对手',
@@ -115,6 +135,12 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
         sources=pd.concat([sources,pd.DataFrame([{'业务日期':date,'类型':'成交完整性检查（不作库存成本）',
             '源文件':file.name,'SHA256':digest,'读取状态':f'已核对并合并同日现货文件；跨日或重复未采用{len(other_days)}行'}
             for file,digest in day_files])],ignore_index=True)
+        if mixed_codes:
+            sources = pd.concat([sources, pd.DataFrame([
+                {'业务日期':date, '指数代码':code, '类型':'混合币种额度库存',
+                 '读取状态':'已确认同日有正式互换回报；现货不同币种不累加对账，FIFO按正式互换结算币种'}
+                for code in sorted(mixed_codes)
+            ])], ignore_index=True)
     if alias_path.exists():
         sources=pd.concat([sources,pd.DataFrame([{'类型':'客户映射','源文件':alias_path.name,
             'SHA256':sha256(alias_path)}])],ignore_index=True)
@@ -124,7 +150,7 @@ def load_quota_inventory(root, as_of, codes, *, report_dir=''):
     return trades.loc[trades['指数代码'].isin(requested)].reset_index(drop=True), sources
 
 
-def remaining_index_costs(trades, usd_cny, *, hkd_cny=None):
+def remaining_index_costs(trades, usd_cny, *, hkd_cny=None, native_cny=None):
     """按客户分别FIFO核销原始本金，汇总绝对占用，客户间多空不抵消。"""
     from .holdings import fifo_index_principal
     fx=Decimal(str(usd_cny))
@@ -138,14 +164,21 @@ def remaining_index_costs(trades, usd_cny, *, hkd_cny=None):
     for col in ('交易份数','交易金额'):
         if not all(Decimal(str(v)).is_finite() and Decimal(str(v))>0 for v in trades[col]):
             raise ValueError(f'指数库存{col}无效')
-    costs,_,_=fifo_index_principal(trades)
+    costs,_,_=fifo_index_principal(trades,allowed_currencies=QUOTA_CURRENCIES)
     result=costs.rename(columns={'FIFO剩余成本USD':'剩余成本USD'})
     if '币种' in result and result['币种'].ne('USD').any():
-        hkd=Decimal(str(hkd_cny)) if hkd_cny is not None else None
-        if hkd is None or not hkd.is_finite() or hkd<=0:
-            raise ValueError('HKD/CNY必须为正有限数，港元本金不能按美元汇率折算')
-        rates={'USD':fx,'HKD':hkd}
-        if not set(result['币种']).issubset(rates):raise ValueError('不支持指数库存币种')
+        inputs = dict(native_cny or {})
+        if hkd_cny is not None:
+            inputs['HKD'] = hkd_cny
+        rates = {'USD':fx}
+        for currency in set(result['币种']) - {'USD'}:
+            try:
+                rate = Decimal(str(inputs.get(currency)))
+            except (InvalidOperation, ValueError) as error:
+                raise ValueError(f'{currency}/CNY必须为正有限数') from error
+            if not rate.is_finite() or rate<=0:
+                raise ValueError(f'{currency}/CNY必须为正有限数')
+            rates[currency] = rate
         result['剩余成本_原币']=result['FIFO剩余成本_原币']
         result['换算汇率_CNY每原币']=result['币种'].map(rates)
         result['已占用成本CNY']=[abs(v)*r for v,r in zip(result['剩余成本_原币'],result['换算汇率_CNY每原币'])]
@@ -198,7 +231,8 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
         raise ValueError("USD/CNY必须为正的有限数")
     if missing_policy not in {"block", "zero"}:
         raise ValueError("缺失额度策略只能是block或zero")
-    if components.duplicated(["指数代码", "证券代码"]).any():
+    identity = (['GAMS市场组','GAMS匹配代码'] if 'GAMS匹配代码' in components else ['证券代码'])
+    if components.duplicated(['指数代码', *identity]).any():
         raise ValueError("同一指数的成分股重复")
     output, checks = [], []
     index_caps = {}
@@ -312,7 +346,8 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
 
 def quota_overview(table, checks, components):
     """逐指数展示完整篮子可新增额度；不同篮子共享GAMS，不计算跨指数合计。"""
-    metadata = components[['指数代码', '清单日期', '报价币种']].drop_duplicates()
+    metadata = (components.groupby(['指数代码', '清单日期'], sort=False)['报价币种']
+                .agg(lambda values: '、'.join(sorted(set(values)))).rename('成分报价币种').reset_index())
     data = table.merge(metadata, on='指数代码', validate='one_to_one').merge(
         checks[['指数代码', '缺失证券', '未取整CNY上限', '库存核对提示']], on='指数代码', validate='one_to_one')
     rows = []
@@ -333,7 +368,8 @@ def quota_overview(table, checks, components):
             status = '额度为零'
         rows.append({'指数代码': row['指数代码'], '状态': status,
                      '可新增金额（CNY）': row['最大可做金额（CNY）'], '可新增份数': units,
-                     '指数币种': row['报价币种'], '限制因素': reason, '清单日期': row['清单日期']})
+                     '指数币种': row.get('指数币种', row['成分报价币种']), '成分报价币种':row['成分报价币种'],
+                     '限制因素': reason, '清单日期': row['清单日期']})
     result = pd.DataFrame(rows)
     result['可新增份数'] = result['可新增份数'].astype('Int64')
     return result

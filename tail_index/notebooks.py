@@ -57,7 +57,7 @@ REFRESH_WEB = False
 OUTPUT_DIR = "输出"
 ''',
      'api.orders(ROOT, AS_OF, INDEX_CODE, INPUT_TYPE, VALUE, currency=CURRENCY, side=SIDE, price_type=PRICE_TYPE, short_sell=SHORT_SELL, index_name=INDEX_NAME, refresh_web=REFRESH_WEB, output_dir=OUTPUT_DIR)'),
-    ('04_额度测算', '打开「额度总览」按指数查看可新增人民币金额、整份数量、状态及限制因素。共享同一标的额度的指数应分别查看。',
+    ('04_额度测算', '打开「额度总览」查看每个指数可新增的人民币金额、整份数量及限制因素。混合市场篮子按每只成分股的币种换算，报价日期与来源见「汇率」。',
 '''AS_OF = None                   # 自动使用台北当天；历史日可填YYYYMMDD
 GAMS_FILE = ""                 # 留空读取 输入/GAMS/GAMS风控额度_日期.xlsx
 REPORT_DIR = "输入/成交回报"      # 累计全部历史日间/隔夜回报；不要求股票回报
@@ -173,7 +173,7 @@ def _show_daily_report(tables):
         if '状态' in overview and len(overview)>12:
             remaining = overview.iloc[12:]
             _preview('其他需关注的额度',remaining[remaining['状态'].ne('可新增')],limit=8)
-        counts = [f'{name} {len(tables[name])} 项' for name in ('过期指数剔除','未映射指数','非美元指数')
+        counts = [f'{name} {len(tables[name])} 项' for name in ('过期指数剔除','未映射指数','非美元指数','汇率异常')
                   if name in tables and not tables[name].empty]
         if counts:
             display(Markdown('**测算范围**　'+'，'.join(counts).replace('非美元指数','不支持币种')+'。原因见 Excel 明细。'))

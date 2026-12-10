@@ -1,5 +1,5 @@
-"""USD/CNY使用腾讯财经，Yahoo备用；HKD换算使用明确币对或同日ECB参考汇率。"""
-from datetime import datetime, timezone
+"""汇率使用明确币对或ECB同日欧元参考汇率，保留来源及报价日期。"""
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 from pathlib import Path
 import tempfile
@@ -151,9 +151,10 @@ def latest_krw_cny(cache_dir=None, *, now=None, bbg_host='localhost',bbg_port=81
                        now=now,bbg_host=bbg_host,bbg_port=bbg_port)
 
 
-# ECB日频欧元参考汇率；三条同日序列交叉换算，不使用最新汇率替代历史日。
+# ECB日频欧元参考汇率；交叉换算使用同一报价日。
 # 官方资料：https://data.ecb.europa.eu/data/datasets/EXR
-ECB_FX_URL='https://data-api.ecb.europa.eu/service/data/EXR/D.HKD+USD+CNY.EUR.SP00.A'
+ECB_FX_URL='https://data-api.ecb.europa.eu/service/data/EXR/'
+ECB_DAILY_XML='https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml'
 
 
 def _get_ecb_bytes(url):
@@ -161,36 +162,98 @@ def _get_ecb_bytes(url):
     return get_bytes(url)
 
 
-def _ecb_hkd_rates(as_of,*,now=None):
+def _ecb_quote(base, quote, values, quote_date, source_url, clock):
+    return {'provider':'ECB欧元参考汇率交叉换算',
+            'symbol':f'EXR.D.{quote}.EUR.SP00.A / EXR.D.{base}.EUR.SP00.A',
+            'base':base,'quote':quote,'rate':float(values[quote]/values[base]),
+            'quote_date':quote_date,'quote_time':None,'fetched_at':clock.isoformat(),'time_precision':'date',
+            'interval':'daily_reference','reference_rates_per_EUR':{c:str(v) for c,v in values.items()},
+            'source_url':source_url}
+
+
+def _ecb_cross_rates(as_of, pairs, *, now=None):
     import csv
     from decimal import Decimal
     from io import StringIO
     from urllib.parse import urlencode
     from .index_reference import positive_decimal
-    target=datetime.strptime(str(as_of).replace('-',''),'%Y%m%d').date().isoformat()
-    query=urlencode({'startPeriod':target,'endPeriod':target,'format':'csvdata'})
-    data=csv.DictReader(StringIO(_get_ecb_bytes(ECB_FX_URL+'?'+query).decode('utf-8-sig')))
-    values={}
+    end = datetime.strptime(str(as_of).replace('-',''),'%Y%m%d').date()
+    target = end.isoformat()
+    currencies = {currency for pair in pairs for currency in pair}
+    query = urlencode({'startPeriod':target,'endPeriod':target,'format':'csvdata'})
+    url = ECB_FX_URL+'D.'+'+'.join(sorted(currencies))+'.EUR.SP00.A?'+query
+    data = csv.DictReader(StringIO(_get_ecb_bytes(url).decode('utf-8-sig')))
+    values = {}
     for row in data:
         c=row.get('CURRENCY')
-        if c not in {'USD','CNY','HKD'}: continue
+        if c not in currencies: continue
         if (row.get('KEY')!=f'EXR.D.{c}.EUR.SP00.A' or row.get('FREQ')!='D'
                 or row.get('CURRENCY_DENOM')!='EUR' or row.get('TIME_PERIOD')!=target
                 or row.get('EXR_TYPE')!='SP00' or row.get('EXR_SUFFIX')!='A' or c in values):
             raise ValueError(f'ECB汇率{target}币对、日期或唯一性核验失败')
         values[c]=positive_decimal(row.get('OBS_VALUE'),f'{target} {c}/EUR')
-    if set(values)!={'USD','CNY','HKD'}:
-        raise ValueError(f'ECB汇率缺少{target}的USD/CNY/HKD同日参考值')
+    if set(values)!=currencies:
+        raise ValueError(f'ECB缺少{target}所需的{"、".join(sorted(currencies))}同日参考汇率')
     stamp=pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
     stamp=stamp.tz_localize('UTC') if stamp.tzinfo is None else stamp.tz_convert('UTC')
-    result={}
-    for base,quote in [('HKD','USD'),('HKD','CNY'),('USD','CNY')]:
-        result[base+'/'+quote]={'provider':'ECB欧元参考汇率交叉换算','symbol':f'EXR.D.{quote}.EUR.SP00.A / EXR.D.{base}.EUR.SP00.A',
-            'base':base,'quote':quote,'rate':float(values[quote]/values[base]),
-            'quote_date':target,'quote_time':None,'fetched_at':stamp.isoformat(),'time_precision':'date',
-            'interval':'daily_reference','reference_rates_per_EUR':{c:str(v) for c,v in values.items()},
-            'source_url':ECB_FX_URL+'?'+query}
-    return result
+    return {f'{base}/{quote}':_ecb_quote(base,quote,values,target,url,stamp) for base,quote in pairs}
+
+
+def _ecb_hkd_rates(as_of,*,now=None):
+    return _ecb_cross_rates(as_of,[('HKD','USD'),('HKD','CNY'),('USD','CNY')],now=now)
+
+
+def _ecb_latest_cny(base, clock):
+    from xml.etree import ElementTree
+    from .index_reference import positive_decimal
+    cube = '{http://www.ecb.int/vocabulary/2002-08-01/eurofxref}Cube'
+    try:
+        root = ElementTree.fromstring(_get_ecb_bytes(ECB_DAILY_XML))
+    except ElementTree.ParseError as error:
+        raise ValueError('ECB最新参考汇率XML不可读') from error
+    days = [entry for entry in root.iter(cube) if entry.get('time')]
+    if len(days)!=1:
+        raise ValueError('ECB最新参考汇率报价日期缺失或重复')
+    quote_date = date.fromisoformat(days[0].get('time'))
+    age = clock.tz_convert('Asia/Taipei').date()-quote_date
+    if not timedelta(0)<=age<=timedelta(days=7):
+        raise ValueError(f'ECB参考汇率报价日期异常或过旧：{quote_date}')
+    values = {}
+    for currency in (base,'CNY'):
+        rates = [entry.get('rate') for entry in days[0].findall(cube) if entry.get('currency')==currency]
+        if len(rates)!=1:
+            raise ValueError(f'ECB缺少唯一的{currency}/EUR参考汇率')
+        values[currency] = positive_decimal(rates[0],f'{currency}/EUR')
+    return _ecb_quote(base,'CNY',values,quote_date.isoformat(),ECB_DAILY_XML,clock)
+
+
+def quota_cny_rate(base, *, as_of=None, now=None):
+    """报价为每单位原币兑换CNY，历史混合篮子只用测算日ECB参考汇率。"""
+    from .tencent import currency_pairs, utc_now
+    if base not in {'JPY','KRW'} and not (base=='USD' and as_of is not None):
+        raise ValueError(f'亚洲币种额度汇率暂不支持{base}')
+    pair = base+'/CNY'
+    clock = utc_now(now)
+    if as_of is not None:
+        return _ecb_cross_rates(as_of,[(base,'CNY')],now=clock)[pair]
+    errors = []
+    if base == 'JPY':
+        # 腾讯JPYCNY是百日元兑人民币；使用反向的一人民币兑日元再取倒数。
+        try:
+            reverse = currency_pairs(['CNYJPY'],now=clock)['CNYJPY']
+            return {**reverse,'base':base,'quote':'CNY','rate':1/reverse['rate'],
+                    'source_pair':'CNY/JPY','symbol':reverse['symbol']+' (reciprocal)'}
+        except (OSError, ValueError) as error:
+            errors.append(f'腾讯财经：{error}')
+    try:
+        return _yfinance_cny(base,now=clock)
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        errors.append(f'Yahoo：{error}')
+    try:
+        reference = _ecb_latest_cny(base,clock)
+        return {**reference,'fallback_used':True,'fallback_reason':'；'.join(errors)}
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f'{pair}不可用：{"；".join(errors)}；ECB：{error}') from error
 
 
 def _latest_hkd_rates(*,now=None):

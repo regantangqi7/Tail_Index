@@ -20,7 +20,7 @@ CCX_MARKET_SUFFIXES = {'O':' UW Equity','N':' UN Equity','OO':' US Equity','HK':
 class UnmappedSecurityError(ValueError):
     def __init__(self,index_code,tickers):
         self.tickers=list(tickers)
-        super().__init__(f'{index_code}清单存在尚未映射的CCX证券代码：{self.tickers}')
+        super().__init__(f'{index_code}清单存在尚未映射的证券代码或报价币种：{self.tickers}')
 
 def positive_decimal(value, label):
     try:
@@ -230,7 +230,7 @@ def active_basket(basket,index_code):
 
 def load_index_basket(index_code, as_of, website_dir):
     """直接采用计算清单每份股数及本币价格，不依赖配套验证文件。"""
-    from .quota import security_market_group
+    from .quota import MARKET_QUOTE_CURRENCIES, security_market_group
     snapshot=open_snapshot(website_dir,as_of)
     excluded = []
     available=discover_indices(snapshot.directory,as_of,required_providers=(),exclude_stale=True,excluded=excluded)
@@ -273,9 +273,11 @@ def load_index_basket(index_code, as_of, website_dir):
     for _,row in basket.iterrows():
         if pd.isna(row['证券简称']) or not str(row['证券简称']).strip(): raise ValueError(f'{index_code}证券简称为空')
         positive_decimal(row['调整后开盘参考价'],'清单本币参考价')
-        market=security_market_group(row['证券代码'])
-        if market not in {'US','KR','HK'}: raise ValueError(f'{index_code}/{row["证券代码"]}尚缺报价币种映射')
-        currencies.append({'US':'USD','KR':'KRW','HK':'HKD'}[market])
+        ticker = row['证券代码']
+        try:
+            currencies.append(MARKET_QUOTE_CURRENCIES[security_market_group(ticker)])
+        except (ValueError, KeyError) as error:
+            raise UnmappedSecurityError(index_code, [ticker]) from error
     basket['报价币种']=currencies
     if set(currencies)=={'USD'}: basket['调整后开盘参考价_USD']=pd.to_numeric(basket['调整后开盘参考价'],errors='raise')
     basis={'供应商':item['provider'],'指数代码':index_code,'数据依据':'仅计算清单',

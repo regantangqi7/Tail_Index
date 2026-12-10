@@ -141,7 +141,7 @@ class QuotaInventoryTests(unittest.TestCase):
     def test_latest_overnight_is_used_without_paired_stock_report(self):
         with tempfile.TemporaryDirectory() as tmp,\
              patch('tail_index.fx.latest_usd_cny',return_value={'rate':7,'provider':'test'}),\
-             patch('tail_index.fx.latest_krw_cny',return_value={'rate':.005,'provider':'test'}):
+             patch('tail_index.fx.quota_cny_rate',return_value={'rate':.005,'base':'KRW','quote':'CNY','provider':'test'}):
             result=api.quota(ROOT,'20261103',output_dir=tmp)
         r=result.tables['限制标的核对'].set_index('指数代码').loc['NU119053']
         self.assertEqual(r['已占用成本CNY'],float(Decimal('92678807.3848')*7))

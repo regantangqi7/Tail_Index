@@ -371,8 +371,10 @@ def orders(root,as_of,index_code,input_type,value,*,currency='USD',side='买入'
 
 
 def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_web=False,bbg_host='localhost',bbg_port=8194,output_dir=''):
-    from .quota import calculate_quota,match_gams,load_quota_inventory,remaining_index_costs,quota_overview
-    from .fx import latest_usd_cny
+    from .quota import QUOTA_CURRENCIES,calculate_quota,match_gams,load_quota_inventory,remaining_index_costs,quota_overview
+    from .fx import latest_usd_cny,quota_cny_rate
+    from .holdings import currency_map
+    from .index_reference import positive_decimal
     as_of = day(as_of if as_of is not None and str(as_of).strip() else datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d'))
     source = resolve(root,gams_file,'输入/GAMS/GAMS风控额度_'+as_of+'.xlsx')
     if not source.exists(): raise FileNotFoundError(f'缺少GAMS额度文件：{source}')
@@ -384,24 +386,67 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     if not columns.issubset(raw): raise ValueError('GAMS缺少证券代码、市场名称或理论可用')
     raw['证券代码'] = raw['证券代码'].astype(str).str.strip().str.upper()
     loaded,sources = baskets(root,as_of,None,refresh_web,skip_unmapped=True)
-    non_usd=[]
+    unsupported=[]
     for code,basket in list(loaded.items()):
         currencies=set(basket['报价币种'])
-        if len(currencies)!=1 or not currencies.issubset({'USD','HKD'}):
-            non_usd.append({'指数代码':code,'清单日期':basket.attrs['清单日期'],
-                            '报价币种':'、'.join(sorted(currencies)),'原因':'当前额度仅支持单一USD或HKD报价指数'})
+        if not currencies or not currencies.issubset(QUOTA_CURRENCIES):
+            unsupported.append({'指数代码':code,'清单日期':basket.attrs['清单日期'],
+                                '报价币种':'、'.join(sorted(currencies)),'原因':'存在不支持的报价币种'})
             del loaded[code]
-    if not loaded: raise ValueError('该日没有可测算的美元或港元报价指数')
+    if not loaded: raise ValueError('该日没有具备支持币种的有效指数清单')
+    component_currencies = {code:set(basket['报价币种']) for code,basket in loaded.items()}
+    index_trades,inventory_sources=load_quota_inventory(root,as_of,list(loaded),report_dir=report_dir,
+                                                        component_currencies=component_currencies)
+    inventory_currency = currency_map(index_trades,'指数代码',allowed_currencies=QUOTA_CURRENCIES)
+    for code,currencies in component_currencies.items():
+        if len(currencies)==1 and inventory_currency.get(code, next(iter(currencies))) not in currencies:
+            raise ValueError(f'{code}库存回报币种与清单报价币种不一致，请核对后测算额度')
+
+    needed = set().union(*component_currencies.values(),inventory_currency.values())
+    today = datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d')
+    fx_day = None if as_of==today else as_of
+    multi_fx = hk_rates(root,fx_day) if 'HKD' in needed else {}
+    historical_mixed_usd = fx_day and any(len(currencies)>1 and 'USD' in currencies
+                                          for currencies in component_currencies.values())
+    if multi_fx:
+        fx = multi_fx['USD/CNY']
+    elif historical_mixed_usd:
+        fx = quota_cny_rate('USD',as_of=fx_day)
+    else:
+        fx = latest_usd_cny(Path(root)/'缓存/汇率')
+    quotes = multi_fx or {'USD/CNY':fx}
+    rates = {'USD':positive_decimal(fx['rate'],'USD/CNY')}
+    if multi_fx:
+        rates['HKD'] = positive_decimal(multi_fx['HKD/CNY']['rate'],'HKD/CNY')
+    rate_errors = {}
+    for currency in sorted(needed & {'JPY','KRW'}):
+        pair = currency+'/CNY'
+        try:
+            quote = quota_cny_rate(currency,as_of=fx_day)
+            if (quote.get('base'),quote.get('quote'))!=(currency,'CNY'):
+                raise ValueError(f'来源币对与{pair}不符')
+            rates[currency] = positive_decimal(quote.get('rate'),pair)
+            quotes[pair] = quote
+        except (OSError, ValueError, RuntimeError) as error:
+            rate_errors[currency] = str(error)
+    fx_issues = []
+    for code,basket in list(loaded.items()):
+        currencies = component_currencies[code]
+        settlement = inventory_currency.get(code, next(iter(currencies)) if len(currencies)==1 else '未确认')
+        missing = sorted((currencies | {settlement}) & rate_errors.keys())
+        if missing:
+            fx_issues.append({'指数代码':code,'状态':'待核对：缺少汇率','指数币种':settlement,
+                              '成分报价币种':'、'.join(sorted(currencies)),'清单日期':basket.attrs['清单日期'],
+                              '限制因素':'；'.join(f'{c}/CNY：{rate_errors[c]}' for c in missing)})
+            del loaded[code]
+    if not loaded:
+        raise ValueError('没有具备所需汇率的指数：'+'；'.join(rate_errors.values()))
+    index_trades = index_trades.loc[index_trades['指数代码'].isin(loaded)] if not index_trades.empty else index_trades
     msci=[code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='msci']
     solactive = [code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='solactive']
     ccx = [code for code,b in loaded.items() if b.attrs['校验口径']['供应商']=='ccx']
-    index_trades,inventory_sources=load_quota_inventory(root,as_of,list(loaded),report_dir=report_dir)
-    inventory_currency = currency_by_code(index_trades, '指数代码')
     parts = []
     for code,basket in loaded.items():
-        native_currency = basket['报价币种'].iloc[0]
-        if inventory_currency.get(code, native_currency) != native_currency:
-            raise ValueError(f'{code}库存回报币种与清单报价币种不一致，请核对后测算额度')
         b = basket.copy()
         b['彭博代码'] = b['证券代码']
         b['证券代码'] = b['证券代码'].str.split().str[0]
@@ -409,14 +454,7 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
         parts.append(b)
     components = pd.concat(parts,ignore_index=True)
     components = match_gams(components,raw)
-    use_hk='HKD' in set(components['报价币种']) or 'HKD' in set(index_trades.get('币种',[]))
-    today=datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d')
-    multi_fx=hk_rates(root,None if as_of==today else as_of) if use_hk else {}
-    fx=multi_fx['USD/CNY'] if use_hk else latest_usd_cny(Path(root)/'缓存/汇率')
-    hkd_cny=multi_fx['HKD/CNY']['rate'] if use_hk else None
-    rates={'USD':float(fx['rate'])}
-    if use_hk: rates['HKD']=float(hkd_cny)
-    components['人民币换算汇率'] = components['报价币种'].map(rates)
+    components['人民币换算汇率'] = components['报价币种'].map(rates).astype(float)
     components['换算汇率_USD每原币'] = components['人民币换算汇率']/float(fx['rate'])
     components['调整后开盘参考价_USD']=components['调整后开盘参考价'].astype(float)*components['换算汇率_USD每原币']
     components['每份参考价值USD']=components['清单股数']*components['调整后开盘参考价_USD']
@@ -424,26 +462,25 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
     components['权重']=components['每份参考价值USD']/components['参考点位']
     # 十进制原币参考价、股数和汇率直接计算，保证正好可做整数份时不会因浮点误差少一份。
     components['每份参考价值CNY'] = [
-        Decimal(str(qty)) * Decimal(str(price)) * Decimal(str(rate))
-        for qty, price, rate in components[['清单股数','调整后开盘参考价','人民币换算汇率']].itertuples(index=False,name=None)
+        Decimal(str(qty)) * Decimal(str(price)) * rates[currency]
+        for qty, price, currency in components[['清单股数','调整后开盘参考价','报价币种']].itertuples(index=False,name=None)
     ]
     components['每份参考价值_原币']=components['清单股数']*components['调整后开盘参考价']
-    inventory_costs=remaining_index_costs(index_trades,fx['rate'],**({'hkd_cny':hkd_cny} if use_hk else {}))
+    inventory_costs=remaining_index_costs(index_trades,fx['rate'],native_cny=rates)
     occupied=inventory_costs.groupby('指数代码')['已占用成本CNY'].sum().to_dict()
     inventory_issues = {}
     if '额度核对提示' in inventory_sources:
         issues = inventory_sources.dropna(subset=['额度核对提示'])
         inventory_issues = issues.groupby('指数代码')['额度核对提示'].agg('；'.join).to_dict()
-    table,checks = calculate_quota(components,fx['rate'],missing_policy,
+    table,checks = calculate_quota(components,float(rates['USD']),missing_policy,
         msci_indices=msci,solactive_indices=solactive,ccx_indices=ccx,
         occupied_cny={code:occupied.get(code,Decimal(0)) for code in [*msci,*solactive,*ccx]},
         inventory_issues=inventory_issues)
-    if use_hk:
-        native=components.groupby('指数代码')['报价币种'].first()
-        points=components.groupby('指数代码')['每份参考价值_原币'].sum()
-        table['指数币种']=table['指数代码'].map(native)
-        table['参考点位_原币']=table['指数代码'].map(points)
-        table['最大可做金额_原币']=pd.to_numeric(table['最大可做份数'],errors='coerce')*table['参考点位_原币']
+    native = {code:next(iter(component_currencies[code])) for code in loaded if len(component_currencies[code])==1}
+    points = components.loc[components['指数代码'].isin(native)].groupby('指数代码')['每份参考价值_原币'].sum()
+    table['指数币种'] = table['指数代码'].map({**native, **inventory_currency}).fillna('未确认')
+    table['参考点位_原币'] = table['指数代码'].map(points)
+    table['最大可做金额_原币'] = pd.to_numeric(table['最大可做份数'],errors='coerce')*table['参考点位_原币']
     exclusion_columns = ['指数代码','供应商','清单日期','测算日期','过期天数','剔除原因','文件']
     exclusions = pd.DataFrame(columns=exclusion_columns)
     if '剔除原因' in sources:
@@ -454,17 +491,21 @@ def quota(root,as_of,*,gams_file='',report_dir='',missing_policy='zero',refresh_
         unmapped=sources.loc[sources['未映射原因'].notna(),unmapped_columns].copy()
     sources = pd.concat([sources,inventory_sources,pd.DataFrame([{'文件':source.name,'SHA256':sha256(source)}])],ignore_index=True)
     overview = quota_overview(table,checks,components)
+    fx_problems = pd.DataFrame(fx_issues,columns=['指数代码','状态','指数币种','成分报价币种','清单日期','限制因素'])
+    if fx_issues:
+        overview = pd.concat([overview, fx_problems.reindex(columns=overview.columns)],ignore_index=True)
     return finish(root,'额度_'+as_of,{'额度总览':overview,'额度汇总':table,'限制标的核对':checks,'成分额度明细':components,
         '库存成本占用':inventory_costs,'指数成交流水':index_trades,'过期指数剔除':exclusions,'未映射指数':unmapped,
-        '非美元指数':pd.DataFrame(non_usd,columns=['指数代码','清单日期','报价币种','原因']),
-        '汇率':pd.DataFrame(list(multi_fx.values()) if multi_fx else [fx]),'来源文件':sources},'美元及港元报价指数按成分证券代码及市场匹配GAMS；'
+        '非美元指数':pd.DataFrame(unsupported,columns=['指数代码','清单日期','报价币种','原因']),
+        '汇率异常':fx_problems,'汇率':pd.DataFrame(quotes.values()),'来源文件':sources},'支持USD、HKD、JPY和KRW成分，按成分证券代码及市场匹配GAMS；'
         '人民币占用按股票原币参考价×对应CNY汇率计算；'
         '最新清单距测算日超过7个自然日的指数自动剔除，明细列于过期指数剔除表。'
         '未知CCX证券代码仅隔离受影响的整个指数，列于未映射指数表，不输出其可用额度；其他资料校验错误仍停止。'
         '仅使用计算清单的每份股数和原币参考价格。每个指数独立测算完整篮子可新增份数，向下取整；'
-        '各指数额度共享GAMS，按完整篮子逐指数独立测算。纯美元篮子使用最新USD/CNY，含港元的历史测算使用指定日参考汇率，实际报价日期与来源见汇率页。'
+        '各指数额度共享GAMS，按完整篮子逐指数独立测算。混合篮子逐股换算，不展示单一原币参考点位。'
+        '混合篮子各币种和HKD、JPY、KRW的历史汇率采用指定日参考值。实际报价日期与来源见汇率页。缺少日元或韩元汇率的指数列为待核对。'
         '每个MSCI指数独立上限15亿元人民币，每个Solactive或CCX指数独立上限30亿元人民币。'
-        'CCX成分明细保留清单原始证券代码，采用本次USD/CNY及HKD/CNY计算人民币占用。'
+        'CCX成分明细保留清单原始证券代码。'
         '可新增额度取GAMS篮子上限与max(指数上限−未平仓成本占用,0)的较小值，再向下取整份数。'
         '指数库存直接累计截至测算日全部正式日间及隔夜回报，按客户和指数先进先出核销原币成交本金，'
         '将剩余本金的绝对值折算人民币后汇总。'

@@ -4,21 +4,21 @@ from collections import deque
 import pandas as pd
 
 
-def currencies(frame):
+def currencies(frame, *, allowed_currencies=('USD','HKD')):
     """Historical reports without a currency column are USD; never guess a non-USD currency."""
     if frame is None:
         return pd.Series(dtype='object')
     values = (frame['币种'].fillna('USD').astype(str).str.strip().str.upper()
               if '币种' in frame else pd.Series('USD',index=frame.index,dtype='object'))
-    invalid = set(values)-{'USD','HKD'}
+    invalid = set(values)-set(allowed_currencies)
     if invalid: raise ValueError(f'库存/估值不支持的交易币种：{sorted(invalid)}')
     return values
 
 
-def currency_map(frame, key):
+def currency_map(frame, key, *, allowed_currencies=('USD','HKD')):
     """One instrument must retain the same native currency over the full history."""
     if frame is None or frame.empty: return {}
-    data=pd.DataFrame({'标识':frame[key],'币种':currencies(frame)})
+    data=pd.DataFrame({'标识':frame[key],'币种':currencies(frame,allowed_currencies=allowed_currencies)})
     grouped=data.groupby('标识',sort=False)['币种'].agg(lambda s: tuple(dict.fromkeys(s)))
     inconsistent=grouped.loc[grouped.map(len).ne(1)]
     if not inconsistent.empty:
@@ -87,9 +87,9 @@ def chronological(frame):
     return data.drop(columns=['__时段顺序'],errors='ignore')
 
 
-def fifo_index_principal(frame):
+def fifo_index_principal(frame, *, allowed_currencies=('USD','HKD')):
     """FIFO using original currency, retaining legacy USD fields only when meaningful."""
-    by_code=currency_map(frame,'指数代码')
+    by_code=currency_map(frame,'指数代码',allowed_currencies=allowed_currencies)
     if set(by_code.values())<={'USD'}: return _fifo_index_principal_native(frame)
     chunks=[]
     for currency in dict.fromkeys(by_code.values()):

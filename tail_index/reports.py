@@ -127,14 +127,16 @@ def swap_file_kind(path):
         book.close()
 
 
-def swap_currency(row,label):
+def swap_currency(row,label,*,allowed_currencies=NATIVE_CURRENCIES,require_explicit=False):
     """无币种列时，按已确认日间港元、隔夜美元报表约定识别；显式列优先。"""
     values={str(row[k]).strip().upper() for k in CURRENCY_FIELDS if row.get(k) is not None and str(row[k]).strip()}
-    aliases={'港币':'HKD','港元':'HKD','美元':'USD','美金':'USD'}
+    aliases={'港币':'HKD','港元':'HKD','美元':'USD','美金':'USD',
+             '日元':'JPY','日圆':'JPY','韩元':'KRW','韩币':'KRW'}
     values={aliases.get(v,v) for v in values}
     if len(values)>1: raise ValueError(f'{label}互换币种字段冲突')
+    if require_explicit and not values: raise ValueError(f'{label}请明确填写正式互换结算币种')
     currency=next(iter(values)) if values else ('HKD' if row.get('成交时段')=='日间' else 'USD')
-    if currency not in NATIVE_CURRENCIES: raise ValueError(f'{label}不支持互换币种{currency}')
+    if currency not in allowed_currencies: raise ValueError(f'{label}不支持互换币种{currency}')
     return currency
 
 
@@ -151,13 +153,14 @@ def swap_rows(path,kind):
     return output
 
 
-def normalized_swaps(data):
+def normalized_swaps(data, *, allowed_currencies=NATIVE_CURRENCIES, explicit_currency_codes=()):
     """在选定指数行上审计币种和跨时段重复；真实同一会话分笔仍保留。"""
     seen={};currencies={}
     for _,row in data:
         label=f'{row["源文件"]}!{row["源行"]}'
         code=str(row['代码']).strip().upper().removesuffix(' INDEX')
-        row['币种']=swap_currency(row,label)
+        row['币种']=swap_currency(row,f'{label}/{code}',allowed_currencies=allowed_currencies,
+                                  require_explicit=code in explicit_currency_codes)
         if code in currencies and currencies[code]!=row['币种']:
             raise ValueError(f'{label}/{code}同一指数出现不同结算币种，请分开指数代码并核对回报')
         currencies[code]=row['币种']
@@ -347,7 +350,8 @@ def execution_dates(row, business_day, label):
     return {**output,'交易日':actual,'市场时区':zone,'日期依据':'实际北京时间转市场当地时间（自动冬夏令时）'}
 
 
-def raw_execution_rows(path, business_day, known_codes, currency='USD', *, source_rows=None):
+def raw_execution_rows(path, business_day, known_codes, currency='USD', *, source_rows=None,
+                       allowed_currencies=NATIVE_CURRENCIES):
     """原始委托快照只取当日成交；客户仅取明确备注，不推断或读累计成交。"""
     required = {'业务日期','委托序号','委托类型','证券代码','交易市场','委托方向',
                 '委托数量','成交数量','成交金额','备注','币种'}
@@ -395,10 +399,11 @@ def raw_execution_rows(path, business_day, known_codes, currency='USD', *, sourc
         native=str(row['币种']).strip().upper()
         market=str(row['交易市场']).strip()
         if currency in {'AUTO',None}:
-            from .quota import GAMS_MARKETS
-            expected={'HK':'HKD','US':'USD'}.get(GAMS_MARKETS.get(market))
-            if native not in NATIVE_CURRENCIES or native!=expected:
-                raise ValueError(f'{label}交易市场{market}与成交币种{native}不符或暂不支持；当前原币支持USD/HKD')
+            from .quota import GAMS_MARKETS, MARKET_QUOTE_CURRENCIES
+            expected=MARKET_QUOTE_CURRENCIES.get(GAMS_MARKETS.get(market))
+            if native not in allowed_currencies or native!=expected:
+                supported='/'.join(sorted(allowed_currencies))
+                raise ValueError(f'{label}交易市场{market}与成交币种{native}不符或暂不支持；当前原币支持{supported}')
         elif native!=currency:
             raise ValueError(f'{label}成交币种{row["币种"]}与REPORT_CURRENCY={currency}不符；请按币种分别导出反算')
         direction=str(row['委托方向']).strip()
@@ -449,7 +454,8 @@ def match_basis(stock_amount, row, label, *, allow_hedge_variance=False):
     return ''
 
 
-def load_index_reports(folder, cutoff_date, codes, *, aliases=None):
+def load_index_reports(folder, cutoff_date, codes, *, aliases=None, allowed_currencies=NATIVE_CURRENCIES,
+                       explicit_currency_codes=()):
     """额度用指数库存：日间与隔夜正式原币回报；不依赖成分股成交。"""
     folder,cutoff=Path(folder),day(cutoff_date)
     aliases={} if aliases is None else aliases
@@ -482,7 +488,8 @@ def load_index_reports(folder, cutoff_date, codes, *, aliases=None):
             data.extend((key,row) for key,row in swap_rows(path,kind)
                 if str(row['代码']).strip().upper().removesuffix(' INDEX') in codes)
             if sha256(path)!=digest: raise ValueError(f'读取期间回报已变化：{path.name}')
-        for _,row in normalized_swaps(data):
+        for _,row in normalized_swaps(data,allowed_currencies=allowed_currencies,
+                                      explicit_currency_codes=explicit_currency_codes):
             n=row['源行']; label=f'{row["源文件"]}!{n}'
             code=str(row['代码']).strip().upper().removesuffix(' INDEX')
             client=str(row['交易对手'] or '').strip();name=str(row['证券简称'] or '').strip()

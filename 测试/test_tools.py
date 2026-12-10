@@ -23,11 +23,12 @@ class ToolTests(unittest.TestCase):
         from tail_index.api import quota
         with tempfile.TemporaryDirectory() as folder,patch('tail_index.api.datetime') as clock,\
              patch('tail_index.fx.latest_usd_cny',return_value={'rate':7,'provider':'test'}),\
-             patch('tail_index.fx.latest_krw_cny',return_value={'rate':.005,'provider':'test'}):
+             patch('tail_index.fx.quota_cny_rate',return_value={'rate':.005,'base':'KRW','quote':'CNY','provider':'test'}):
             clock.now.return_value.strftime.return_value='20261103'
             clock.now.return_value.isoformat.return_value='2026-11-03T09:00:00+08:00'
             result=quota(ROOT,None,output_dir=folder)
-            self.assertEqual(len(result.tables['额度汇总']),10)
+            self.assertEqual(len(result.tables['额度汇总']),11)
+            self.assertIn('NU116739',result.tables['额度汇总']['指数代码'].values)
             self.assertEqual(result.files[0].name,'额度_20261103.xlsx')
 
     def test_quota_rejects_mismatched_gams_date_before_reading(self):
@@ -42,15 +43,19 @@ class ToolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'每份股数错误'):
                 quota(ROOT,'20261029',output_dir=folder)
 
-    def test_quota_excludes_krw_baskets_and_does_not_request_krw_fx(self):
+    def test_quota_keeps_other_baskets_when_krw_fx_is_missing(self):
         from tail_index.api import quota
         with tempfile.TemporaryDirectory() as folder,patch('tail_index.fx.latest_usd_cny',return_value={
-            'rate':7.2,'provider':'腾讯财经','quote_date':'2026-10-29'}),patch('tail_index.fx.latest_krw_cny') as krw:
+            'rate':7.2,'provider':'腾讯财经','quote_date':'2026-10-29'}),patch(
+                'tail_index.fx.quota_cny_rate',side_effect=ValueError('测试无同日汇率')) as krw:
             result = quota(ROOT,'20261029',output_dir=folder)
-        krw.assert_not_called()
+        krw.assert_called_once_with('KRW',as_of='20261029')
         self.assertEqual(len(result.tables['额度汇总']),8)
         self.assertNotIn('NU116739',result.tables['额度汇总']['指数代码'].values)
-        self.assertEqual(result.tables['非美元指数'].set_index('指数代码').loc['NU116739','报价币种'],'KRW')
+        self.assertEqual(result.tables['汇率异常'].set_index('指数代码').loc['NU116739','成分报价币种'],'KRW')
+        row = result.tables['额度总览'].set_index('指数代码').loc['NU116739']
+        self.assertEqual(row['状态'],'待核对：缺少汇率')
+        self.assertTrue(pd.isna(row['可新增份数']))
         self.assertTrue(result.tables['成分额度明细']['报价币种'].eq('USD').all())
 
     def test_cross_market_same_code_is_not_a_gams_match(self):
