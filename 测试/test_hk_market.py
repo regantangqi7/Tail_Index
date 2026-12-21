@@ -25,6 +25,33 @@ def ecb_payload(day='2026-12-01'):
         for c,v in [('HKD',8),('USD',1),('CNY',7)]])).encode()
 
 class HKMarketTests(unittest.TestCase):
+    def test_timeout_uses_exact_ecb_history_then_offline_cache(self):
+        from tail_index.fx import hk_fx_rates
+        xml=b'''<Cube xmlns="http://www.ecb.int/vocabulary/2002-08-01/eurofxref">
+          <Cube time="2026-12-02"><Cube currency="USD" rate="2"/></Cube>
+          <Cube time="2026-12-01"><Cube currency="USD" rate="1"/>
+          <Cube currency="HKD" rate="8"/><Cube currency="CNY" rate="7"/></Cube></Cube>'''
+        with tempfile.TemporaryDirectory() as tmp, patch('tail_index.fx._get_ecb_bytes',
+                side_effect=[TimeoutError('read timed out'),xml]) as fetch:
+            for _ in range(2):
+                rates=hk_fx_rates(tmp,as_of='20261201',now='2026-12-03T09:30Z')
+                self.assertEqual(rates['HKD/USD']['rate'],0.125)
+                self.assertEqual(rates['HKD/CNY']['quote_date'],'2026-12-01')
+                self.assertIn('hist-90d.xml',rates['HKD/USD']['source_url'])
+            self.assertEqual(fetch.call_count,2)
+        for invalid in (xml.replace(b'12-01',b'11-30'),xml.replace(b'CNY',b'HKD')):
+            with tempfile.TemporaryDirectory() as tmp, patch('tail_index.fx._get_ecb_bytes',
+                    side_effect=[TimeoutError(),invalid]) as fetch:
+                with self.assertRaisesRegex(OSError,'2026-12-01'):
+                    hk_fx_rates(tmp,as_of='20261201',now='2026-12-03T09:30Z')
+                self.assertFalse(list(Path(tmp).glob('*.json')))
+
+    def test_same_day_when_all_sources_time_out(self):
+        from tail_index.fx import hk_fx_rates, ValuationFXUnavailable
+        with patch('tail_index.tencent.get_bytes',side_effect=TimeoutError('timeout')), \
+                self.assertRaisesRegex(ValuationFXUnavailable,'腾讯'):
+            hk_fx_rates(as_of='20261202',now='2026-12-02T09:30Z')
+
     def test_ccx_hk_basket_and_local_point(self):
         from tail_index.index_reference import load_index_basket,calculate_index_reference
         from tail_index.website import update_website

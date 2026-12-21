@@ -135,7 +135,10 @@ def add_dividends(root, tables, reports, as_of, *, custom='', fx=None):
         scope += '；内置公告核对至2026-12-01，此后需核对补充事件'
     if detail['汇率USD每原币'].isna().any():
         scope += '；缺估值日汇率'
-    if pd.isna(pnl['业务合计']):
+    if '缺失估值汇率' in tables:
+        scope += '；缺同日HKD/USD，跨币种合计留空，原币见各币种损益'
+    if ('缺失指数收盘' in tables and not tables['缺失指数收盘'].empty) or (
+            '缺失指数收盘' not in tables and pd.isna(pnl['业务合计'])):
         scope += '；缺官方指数点位'
     rows = [
         ('含股息业务盈利（税费前估算）', _strict_sum([pnl['业务合计'], net]), scope),

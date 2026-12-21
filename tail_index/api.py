@@ -194,6 +194,7 @@ def hk_rates(root,as_of=None):
 def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
              index_close_file='',stock_close_file='',dividend_file='',quote_source='tencent',bbg_host='localhost',bbg_port=8194,output_dir=''):
     from .tracking import value_and_track
+    from .fx import ValuationFXUnavailable
     from .market import closing_prices
     as_of = day(required(as_of,'跟踪估值日 AS_OF'))
     data = reports(root,as_of,report_dir)
@@ -236,18 +237,26 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
                           allow_missing_indices=True,supplier_indices=suppliers,
                           expected_stock_markets=expected_stock_markets,**quote_options)
     components = pd.DataFrame(components,columns=['指数代码','证券代码','证券名称','每份指数股数','清单日期','币种'])
-    fx = hk_rates(root,as_of) if use_hk else {}
-    tables = value_and_track(data,components,iq,sq,as_of,**({'fx_to_usd':{'HKD':fx['HKD/USD']['rate']}} if use_hk else {}))
+    fx, rates, warning = {}, {}, ''
+    if use_hk:
+        try:
+            fx=hk_rates(root,as_of)
+            rates['HKD']=fx['HKD/USD']['rate']
+        except ValuationFXUnavailable as error:
+            warning=(f'缺少{as_of}同日HKD/USD，港元原币损益见「各币种损益」，美元折算和跨币种合计留空。'
+                     f'请联网重跑或复制同日 缓存/汇率/HKD_FX_{as_of}.json 后重跑。')
+            fx_issue={'估值日':as_of,'币对':'HKD/USD','说明':warning,'缺失原因':str(error)}
+    tables = value_and_track(data,components,iq,sq,as_of,fx_to_usd=rates,allow_missing_fx=bool(warning))
     if fx: tables['估值汇率']=pd.DataFrame(list(fx.values()))
-    from .dividend_reporting import add_dividends
-    add_dividends(root,tables,data,as_of,custom=dividend_file,
-                  fx={'HKD':fx['HKD/USD']['rate']} if use_hk else {})
+    if warning: tables['缺失估值汇率']=pd.DataFrame([fx_issue])
     missing_indices=sorted(set(codes)-set(iq['指数代码']))
     unavailable=iq.attrs.get('未取到点位原因',{})
     tables['缺失指数收盘']=pd.DataFrame([{'指数代码':code,'估值日':as_of,
         '缺失原因':unavailable.get(code,'缺少同日供应商收盘点位'),
         '说明':'指数估值及相关业务盈亏留空，可通过INDEX_CLOSE_FILE补齐。'} for code in missing_indices],
         columns=['指数代码','估值日','缺失原因','说明'])
+    from .dividend_reporting import add_dividends
+    add_dividends(root,tables,data,as_of,custom=dividend_file,fx=rates)
     if data.raw_checks is not None and not data.raw_checks.empty:
         tables['原始明细核对']=data.raw_checks.copy()
     close_column='收盘价格_原币' if use_hk else '收盘价格USD'
@@ -256,7 +265,7 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
     if use_hk:
         close=tables['收盘行情']
         close['币种']=close['币种'].fillna('USD')
-        close['收盘价格USD']=pd.to_numeric(close[close_column],errors='coerce')*close['币种'].map({'USD':1,'HKD':float(fx['HKD/USD']['rate'])})
+        close['收盘价格USD']=pd.to_numeric(close[close_column],errors='coerce')*close['币种'].map({'USD':1,**rates})
     tables['成分依据'] = components
     tables['网站资料来源'] = sources
     pair_file = Path(root)/'输入/纠错配对.csv'
@@ -270,7 +279,7 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
             '类型':'纠错成交配对','源文件':pair_file.name,'SHA256':pair_digest}])],ignore_index=True)
     front = {name:tables[name] for name in ('业务盈利','损益汇总','正股股息明细','缺失指数收盘','未分配调整损益','纠错成交核对',
                                             '汇总指数跟踪','逐股损益贡献') if name in tables and not tables[name].empty}
-    return finish(root,'跟踪_'+as_of,{**front,**tables},'独立重读双回报，使用指定日收盘价。对冲误差=股票市值−指数市值；'
+    return finish(root,'跟踪_'+as_of,{**front,**tables},warning+'独立重读双回报，使用指定日收盘价。对冲误差=股票市值−指数市值；'
         '绝对误差先在客户、指数、证券明细取绝对值再加总，bps以指数市值绝对值为分母；'
         '零指数市值的bps留空。成本按原回报金额移动加权平均，按日期及原回报行序处理；'
         '业务盈亏=正股对冲盈亏−客户指数盈亏，分别展示已实现、未实现及累计盈亏；'

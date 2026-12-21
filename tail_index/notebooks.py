@@ -145,6 +145,10 @@ def _show_files(result,root):
 def _show_daily_report(tables):
     from IPython.display import Markdown, display
     if '损益汇总' in tables:
+        if '缺失估值汇率' in tables:
+            display(Markdown('**估值未完成**　'+tables['缺失估值汇率'].iloc[0]['说明']))
+            _preview('按原币核对业务损益',tables['各币种损益'].loc[tables['各币种损益']['项目'].eq('业务合计')],
+                     ['币种','已实现盈亏_原币','未实现盈亏_原币','累计盈亏_原币'])
         _preview('含已登记股息的业务盈利（USD）',tables.get('业务盈利'),['项目','金额USD','说明'])
         summary = tables['损益汇总']
         if '口径' in summary:

@@ -1,5 +1,6 @@
 """汇率使用明确币对或ECB同日欧元参考汇率，保留来源及报价日期。"""
 from datetime import date, datetime, timedelta, timezone
+from http.client import HTTPException
 import hashlib
 from pathlib import Path
 import tempfile
@@ -155,6 +156,11 @@ def latest_krw_cny(cache_dir=None, *, now=None, bbg_host='localhost',bbg_port=81
 # 官方资料：https://data.ecb.europa.eu/data/datasets/EXR
 ECB_FX_URL='https://data-api.ecb.europa.eu/service/data/EXR/'
 ECB_DAILY_XML='https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml'
+ECB_CUBE='{http://www.ecb.int/vocabulary/2002-08-01/eurofxref}Cube'
+
+
+class ValuationFXUnavailable(OSError):
+    """同日汇率来源不可用。日期参数、缓存校验和本地读写错误仍向上抛出。"""
 
 
 def _get_ecb_bytes(url):
@@ -199,31 +205,55 @@ def _ecb_cross_rates(as_of, pairs, *, now=None):
     return {f'{base}/{quote}':_ecb_quote(base,quote,values,target,url,stamp) for base,quote in pairs}
 
 
-def _ecb_hkd_rates(as_of,*,now=None):
-    return _ecb_cross_rates(as_of,[('HKD','USD'),('HKD','CNY'),('USD','CNY')],now=now)
-
-
-def _ecb_latest_cny(base, clock):
+def _ecb_xml_day(url, target=None):
     from xml.etree import ElementTree
-    from .index_reference import positive_decimal
-    cube = '{http://www.ecb.int/vocabulary/2002-08-01/eurofxref}Cube'
     try:
-        root = ElementTree.fromstring(_get_ecb_bytes(ECB_DAILY_XML))
+        root = ElementTree.fromstring(_get_ecb_bytes(url))
     except ElementTree.ParseError as error:
-        raise ValueError('ECB最新参考汇率XML不可读') from error
-    days = [entry for entry in root.iter(cube) if entry.get('time')]
+        raise ValueError('ECB参考汇率XML不可读') from error
+    days = [entry for entry in root.iter(ECB_CUBE) if entry.get('time')
+            and (target is None or entry.get('time')==target)]
     if len(days)!=1:
-        raise ValueError('ECB最新参考汇率报价日期缺失或重复')
-    quote_date = date.fromisoformat(days[0].get('time'))
-    age = clock.tz_convert('Asia/Taipei').date()-quote_date
-    if not timedelta(0)<=age<=timedelta(days=7):
-        raise ValueError(f'ECB参考汇率报价日期异常或过旧：{quote_date}')
+        raise ValueError(f'ECB{target or "最新"}参考汇率报价日期缺失或重复')
+    return days[0]
+
+
+def _ecb_xml_values(day, currencies):
+    from .index_reference import positive_decimal
     values = {}
-    for currency in (base,'CNY'):
-        rates = [entry.get('rate') for entry in days[0].findall(cube) if entry.get('currency')==currency]
+    for currency in currencies:
+        rates = [entry.get('rate') for entry in day.findall(ECB_CUBE) if entry.get('currency')==currency]
         if len(rates)!=1:
             raise ValueError(f'ECB缺少唯一的{currency}/EUR参考汇率')
         values[currency] = positive_decimal(rates[0],f'{currency}/EUR')
+    return values
+
+
+def _ecb_hkd_rates(as_of,*,now=None):
+    from .tencent import utc_now
+    pairs=[('HKD','USD'),('HKD','CNY'),('USD','CNY')]
+    try:
+        return _ecb_cross_rates(as_of,pairs,now=now)
+    except (OSError,HTTPException) as primary:
+        clock=utc_now(now)
+        age=clock.tz_convert('Asia/Taipei').date()-date.fromisoformat(as_of)
+        filename='eurofxref-hist-90d.xml' if age<timedelta(days=90) else 'eurofxref-hist.xml'
+        url=ECB_DAILY_XML.rsplit('/',1)[0]+'/'+filename
+        try:
+            values=_ecb_xml_values(_ecb_xml_day(url,as_of),('USD','CNY','HKD'))
+        except (OSError,HTTPException,ValueError) as secondary:
+            raise ValuationFXUnavailable(f'{as_of} ECB接口：{primary}；历史文件：{secondary}') from secondary
+        return {f'{base}/{quote}':{**_ecb_quote(base,quote,values,as_of,url,clock),
+                'fallback_reason':f'ECB接口不可用：{primary}；采用同日历史文件'} for base,quote in pairs}
+
+
+def _ecb_latest_cny(base, clock):
+    day = _ecb_xml_day(ECB_DAILY_XML)
+    quote_date = date.fromisoformat(day.get('time'))
+    age = clock.tz_convert('Asia/Taipei').date()-quote_date
+    if not timedelta(0)<=age<=timedelta(days=7):
+        raise ValueError(f'ECB参考汇率报价日期异常或过旧：{quote_date}')
+    values = _ecb_xml_values(day,(base,'CNY'))
     return _ecb_quote(base,'CNY',values,quote_date.isoformat(),ECB_DAILY_XML,clock)
 
 
@@ -295,7 +325,7 @@ def hk_fx_rates(cache_dir=None,*,as_of=None,now=None):
                     r.get('quote_date')==date.isoformat() and r.get('interval')=='daily_reference'
                     and (r.get('base'),r.get('quote'))==tuple(pair.split('/'))
                     and positive_decimal(r.get('rate'),pair)>0 for pair,r in cached.items()):
-                result=cached
+                return {pair:{**r,'snapshot':str(path.resolve())} for pair,r in cached.items()}
             else:
                 raise ValueError(f'{path.name}日期/币对格式异常，不能用于估值')
         else:
@@ -304,9 +334,12 @@ def hk_fx_rates(cache_dir=None,*,as_of=None,now=None):
             except (OSError,ValueError,KeyError) as error:
                 if date!=today:
                     raise
-                result=_latest_hkd_rates(now=clock)
-                if any(r['quote_date']!=date.isoformat() for r in result.values()):
-                    raise ValueError(f'无法取得{date}对应的有效汇率') from error
+                try:
+                    result=_latest_hkd_rates(now=clock)
+                    if any(r['quote_date']!=date.isoformat() for r in result.values()):
+                        raise ValueError(f'无法取得{date}对应的有效汇率')
+                except (OSError,HTTPException,ValueError,KeyError) as latest:
+                    raise ValuationFXUnavailable(f'{date} ECB：{error}；腾讯：{latest}') from latest
                 for r in result.values():
                     r['fallback_reason']=f'ECB当日参考价尚不可用：{error}；现使用同日时点腾讯报价'
                 name='HKD_FX_latest_'+date.strftime('%Y%m%d')+'.json'

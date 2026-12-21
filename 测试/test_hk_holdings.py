@@ -27,6 +27,62 @@ class MixedCurrencyHoldingsTests(unittest.TestCase):
                         columns=['证券代码','证券名称','当前价格','币种'])
         return Reports(indices,stocks,pd.DataFrame(),pd.DataFrame(),adjustment_trades=adjustments),components,iq,sq
 
+    def test_tracking_offline_keeps_native_and_blanks_combined_usd(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from tail_index import api
+        reports,_,iq,sq=self.data(False)
+        reports.stock_trades['日期']=pd.Timestamp('2026-11-30')
+        baskets={}
+        for code,ticker,currency in [('H','00001 HK Equity','HKD'),('U','AAA US Equity','USD')]:
+            basket=pd.DataFrame([{'证券代码':ticker,'报价币种':currency,'证券简称':ticker,'清单股数':1}])
+            basket.attrs['清单日期']='20261201'
+            baskets[code]=basket
+        with tempfile.TemporaryDirectory() as tmp, patch.object(api,'reports',return_value=reports), \
+                patch.object(api,'baskets',return_value=(baskets,pd.DataFrame())), \
+                patch('tail_index.market.closing_prices',return_value=(iq,sq)), \
+                patch('tail_index.fx._get_ecb_bytes',side_effect=TimeoutError('read timed out')):
+            result=api.tracking(Path(tmp),'20261201')
+            tables=result.tables
+            pnl=tables['各币种损益'].query("项目 == '业务合计'").set_index('币种')
+            self.assertEqual(pnl.loc['HKD','累计盈亏_原币'],400)
+            self.assertTrue(pd.isna(pnl.loc['HKD','累计盈亏USD']))
+            self.assertEqual(pnl.loc['USD','累计盈亏USD'],20)
+            self.assertTrue(pd.isna(tables['损益汇总'].iloc[0]['累计盈亏USD']))
+            self.assertTrue(pd.isna(tables['收盘行情'].set_index('代码').loc['00001','收盘价格USD']))
+            self.assertIn('HKD/USD',tables['业务盈利'].iloc[0]['说明'])
+            self.assertNotIn('缺官方指数点位',tables['业务盈利'].iloc[0]['说明'])
+            self.assertIn('HKD_FX_20261201.json',result.message)
+            saved=pd.read_excel(result.files[0],sheet_name='业务盈利')
+            self.assertTrue(pd.isna(saved.iloc[0]['金额USD']))
+            self.assertFalse((Path(tmp)/'缓存/汇率/HKD_FX_20261201.json').exists())
+            from tail_index.notebooks import show
+            from IPython.display import Markdown
+            with patch('IPython.display.display') as display:
+                show(result,Path(tmp))
+            text=''.join(call.args[0].data for call in display.call_args_list if isinstance(call.args[0],Markdown))
+            self.assertIn('HKD_FX_20261201.json',text)
+            self.assertIn('按原币核对业务损益',text)
+            cache=Path(tmp)/'缓存/汇率/HKD_FX_20261201.json'
+            cache.parent.mkdir(parents=True,exist_ok=True)
+            cache.write_text('{}',encoding='utf8')
+            with self.assertRaisesRegex(ValueError,'不能用于估值'):
+                api.tracking(Path(tmp),'20261201')
+
+    def test_offline_adjustments_and_hkd_only(self):
+        reports,components,iq,sq=self.data()
+        result=value_and_track(reports,components,iq,sq,'20261201',allow_missing_fx=True)
+        adj=result['调整后逐股持仓'].set_index('证券代码').loc['00001']
+        self.assertEqual(adj['调整后股票市值_原币'],10120)
+        self.assertTrue(pd.isna(adj['调整后股票市值USD']))
+        reports,components,iq,sq=self.data(False)
+        reports.stock_trades=reports.stock_trades.iloc[1:]
+        reports.index_trades=reports.index_trades.iloc[1:]
+        only=value_and_track(reports,components.iloc[1:],iq.iloc[1:],sq.iloc[1:],'20261201',allow_missing_fx=True)
+        self.assertTrue(only['各币种损益']['换算汇率_USD每原币'].isna().all())
+        self.assertTrue(only['损益汇总']['累计盈亏USD'].isna().all())
+
     def test_native_inventory_and_fifo_not_labeled_usd(self):
         reports,*_=self.data()
         tables=build_holdings(reports)

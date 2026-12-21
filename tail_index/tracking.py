@@ -296,7 +296,7 @@ def _adjustment_only_native(adjustments,stock_quotes):
     return {'未分配调整损益':adjustment_pnl(adjustments,prices)}
 
 
-def value_and_track(reports,components,index_quotes,stock_quotes,as_of,*,fx_to_usd=None):
+def value_and_track(reports,components,index_quotes,stock_quotes,as_of,*,fx_to_usd=None,allow_missing_fx=False):
     """Calculate each currency natively, then translate valuation-day values to USD.
 
     Only homogeneous native-currency index baskets are supported. Raw fills, FIFO,
@@ -325,6 +325,9 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of,*,fx_to_u
         return _with_pnl_overview(result,[native],as_of)
     rates={'USD':Decimal(1)}
     for ccy in sorted(all_ccy-{'USD'}):
+        if allow_missing_fx and ccy not in (fx_to_usd or {}):
+            rates[ccy]=None
+            continue
         try:
             rate=Decimal(str((fx_to_usd or {}).get(ccy)))
             if not rate.is_finite() or rate<=0: raise ValueError()
@@ -353,7 +356,9 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of,*,fx_to_u
                                            index_quotes.loc[index_quotes['指数代码'].isin(codes)],
                                            native_sq,as_of)
         _add_stock_accounting(tables,native_stock,native_adj,native_sq)
-        breakdown.append(native_amounts(_pnl_breakdown(tables),ccy,fx_to_usd=rates[ccy],explicit=True))
+        native=native_amounts(_pnl_breakdown(tables),ccy,fx_to_usd=rates[ccy],explicit=True)
+        native['换算汇率_USD每原币']=rates[ccy]
+        breakdown.append(native)
         for name,table in tables.items():
             if name in {'双回报核对','来源文件','业务损益总览','独立调整成交'}: continue
             converted=native_amounts(table,ccy,fx_to_usd=rates[ccy],explicit=True)
@@ -387,11 +392,12 @@ def value_and_track(reports,components,index_quotes,stock_quotes,as_of,*,fx_to_u
         combined['数量偏差']=combined['证券数量'].astype(float)-combined['理论证券数量'].astype(float)
         combined['收盘价_原币']=combined['证券代码'].map(stock_quotes.set_index('证券代码')['当前价格'])
         combined['换算汇率_USD每原币']=combined['币种'].map(rates)
-        combined['收盘价USD']=[Decimal(str(p))*r if pd.notna(p) else None
+        combined['收盘价USD']=[Decimal(str(p))*r if pd.notna(p) and pd.notna(r) else None
                                for p,r in zip(combined['收盘价_原币'],combined['换算汇率_USD每原币'])]
         combined['调整后股票市值_原币']=[Decimal(str(q))*Decimal(str(p)) if q else Decimal(0)
                                           for q,p in zip(combined['证券数量'],combined['收盘价_原币'])]
-        combined['调整后股票市值USD']=[v*r for v,r in zip(combined['调整后股票市值_原币'],combined['换算汇率_USD每原币'])]
+        combined['调整后股票市值USD']=[v*r if pd.notna(r) else None
+                                      for v,r in zip(combined['调整后股票市值_原币'],combined['换算汇率_USD每原币'])]
         result['调整后逐股持仓']=combined.merge(summary[['证券代码','理论取整股数','建议方向','建议调整股数']],
                                              on='证券代码',how='left',validate='one_to_one')
         result['独立调整成交']=adjustments.copy()
