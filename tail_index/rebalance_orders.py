@@ -12,6 +12,7 @@ from .adjustments import export_adjustment_template, integer, plan_adjustments
 from .order_template import normalize_template_market
 from .quota import GAMS_MARKETS
 from .reports import day, rows, sha256
+from .symbols import us_trade_symbol
 
 
 def _now():
@@ -42,7 +43,7 @@ def _read_positions(path, portfolio, trade_day, scope):
             if day(row['日期']) != trade_day:
                 raise ValueError(f'组合{portfolio}系统持仓日期与{trade_day}不一致')
             found = True
-        symbol = str(row['证券代码']).strip().upper()
+        symbol = us_trade_symbol(str(row['证券代码']).strip().upper())
         if symbol not in scope or day(row['日期']) != trade_day:
             continue
         venue = normalize_template_market(symbol, raw_venue)

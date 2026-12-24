@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 from openpyxl import load_workbook
+from .symbols import us_trade_symbol
 
 INDEX_COLUMNS = ['日期','客户名称','指数名称','指数代码','买卖方向','交易份数','交易金额','指数点位','指数流水编号']
 STOCK_COLUMNS = ['日期','客户名称','指数名称','指数代码','证券代码','买卖方向','交易数量','交易均价','交易金额','股票流水编号','指数流水编号']
@@ -197,6 +198,7 @@ def normalize_stock_ticker(value,market,currency=None):
         if not ticker.isdigit() or len(ticker)>5: raise ValueError(f'港股证券代码无效：{value}')
         ticker=ticker.zfill(5)
     elif market=='韩国交易所' and ticker.isdigit(): ticker=ticker.zfill(6)
+    elif currency=='USD' or market=='纽交所': ticker=us_trade_symbol(ticker)
     if not re.fullmatch(r'[A-Z0-9][A-Z0-9./-]*',ticker): raise ValueError(f'证券代码格式错误：{value}')
     return ticker
 

@@ -2,6 +2,7 @@
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import pandas as pd
+from .symbols import component_symbol
 
 def read_number(value, label, *, allow_zero=False):
     try:
@@ -163,14 +164,14 @@ def infer_report_groups(stocks, baskets):
                 raise ValueError(f'{code}成交币种{currency}与当日成分清单报价币种不符')
             if '交易市场' in group:
                 from .quota import security_market_group,GAMS_MARKETS
-                expected={t.split()[0]:security_market_group(t) for t in basket['证券代码']}
+                expected={component_symbol(t):security_market_group(t) for t in basket['证券代码']}
                 for _,r in group.iterrows():
                     if pd.isna(r['交易市场']) and currency=='USD' and pd.isna(r.get('委托序号')):
                         continue  # 旧美元简版无市场，原始委托明细仍逐行验证。
                     actual=GAMS_MARKETS.get(r['交易市场'])
                     if actual is None or actual!=expected.get(r['证券代码']):
                         raise ValueError(f'{code}/{r["证券代码"]}回报交易市场与成分清单不符：{r["交易市场"]}')
-            basket['证券代码'] = basket['证券代码'].str.split().str[0]
+            basket['证券代码'] = basket['证券代码'].map(component_symbol)
             basket['每份股数'] = basket['清单股数']
             if basket['证券代码'].duplicated().any():
                 raise ValueError(f'{code}成分存在跨市场同代码，当前回报不能唯一识别')

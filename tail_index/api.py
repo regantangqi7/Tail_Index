@@ -15,6 +15,7 @@ from .reports import load_reports,stock_rows,sha256,day
 from .holdings import build_holdings
 from .storage import write_workbook,atomic_json
 from .rebalance_workflow import run as closing_rebalance
+from .symbols import component_symbol, us_quote_symbol, us_trade_symbol
 
 
 @dataclass
@@ -137,18 +138,16 @@ def inventory(root,as_of,*,report_dir='',output_dir='',adjustment_as_of=None,pos
 
 def baskets(root,as_of,codes=None,refresh=False,*,skip_unmapped=False):
     from .website import ensure_snapshot
-    from .indexdata import discover_indices
     from .index_reference import load_index_basket,UnmappedSecurityError
     folder = Path(root)/'缓存/网站'
     snapshot = ensure_snapshot(folder,as_of,refresh=refresh)
-    excluded = []
-    available = discover_indices(snapshot.directory,as_of,required_providers=(),exclude_stale=True,excluded=excluded)
+    available,excluded = snapshot.index_catalog
     requested = list(available) if codes is None else list(codes)
     if not requested: raise ValueError('没有需要读取的指数')
     output,records = {},list(excluded) if codes is None else []
     for code in requested:
         try:
-            basket,date,sources = load_index_basket(code,as_of,folder)
+            basket,date,sources = load_index_basket(code,as_of,folder,snapshot=snapshot)
         except UnmappedSecurityError as error:
             if not skip_unmapped or codes is not None: raise
             item=available[code]
@@ -212,7 +211,7 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
             raise ValueError(f'{code}正式回报币种与清单报价币种不符')
         for _,row in basket.iterrows():
             ticker = row['证券代码']
-            symbol = ticker.split()[0]
+            symbol = component_symbol(ticker)
             if symbol in stock_links and stock_links[symbol]!=ticker: raise ValueError('同名证券存在不同清单链接')
             stock_links[symbol] = ticker
             if stock_currencies.setdefault(symbol,native)!=native:
@@ -223,10 +222,10 @@ def tracking(root,as_of,*,report_dir='',refresh_web=False,refresh_quotes=False,
                 '每份指数股数':row['清单股数'],'清单日期':basket.attrs['清单日期'],'币种':native})
     client_stocks = holdings['客户指数股票持仓']
     for symbol in client_stocks.loc[client_stocks['证券数量'].ne(0),'证券代码'].unique():
-        stock_links.setdefault(symbol,symbol+(' HK Equity' if stock_currencies.get(symbol)=='HKD' else ' US Equity'))
+        stock_links.setdefault(symbol,symbol+' HK Equity' if stock_currencies.get(symbol)=='HKD' else us_quote_symbol(symbol)+' US Equity')
     all_stocks=holdings['汇总股票持仓']
     for symbol in all_stocks.loc[all_stocks['证券数量'].ne(0),'证券代码'].unique():
-        stock_links.setdefault(symbol,symbol+(' HK Equity' if stock_currencies.get(symbol)=='HKD' else ' US Equity'))
+        stock_links.setdefault(symbol,symbol+' HK Equity' if stock_currencies.get(symbol)=='HKD' else us_quote_symbol(symbol)+' US Equity')
     manual = resolve(root,index_close_file,index_close_file) if index_close_file else ''
     manual_stocks = resolve(root,stock_close_file,stock_close_file) if stock_close_file else ''
     suppliers={code:basket.attrs.get('校验口径',{}).get('供应商') for code,basket in loaded.items()}
@@ -667,6 +666,8 @@ def inverse(root,report_file,order_record,remark,client,*,report_currency='AUTO'
     if set(selected['指数代码'])!={record['指数代码']} or set(selected['买卖方向'])!={record['方向']}:
         raise ValueError('成交指数或方向与原单不同')
     basket = pd.DataFrame(record['成分明细'])
+    if report_currency=='USD':
+        basket['证券代码']=basket['证券代码'].map(us_trade_symbol)
     unknown = set(selected['证券代码'])-set(basket['证券代码'])
     if unknown: raise ValueError(f'成交证券不在原单：{unknown}')
     rows = []

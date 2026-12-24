@@ -2,13 +2,15 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 import io
 import time
 import hashlib
 import re
 import unicodedata
 import pandas as pd
-from tail_index.indexdata import latest_file, discover_indices
+from tail_index.indexdata import latest_file, date_key
+from tail_index.symbols import BRK_CLASS_PATTERN, us_quote_symbol
 from tail_index.website import open_snapshot
 
 
@@ -228,12 +230,14 @@ def active_basket(basket,index_code):
     return result,exits
 
 
-def load_index_basket(index_code, as_of, website_dir):
+def load_index_basket(index_code, as_of, website_dir, *, snapshot=None):
     """直接采用计算清单每份股数及本币价格，不依赖配套验证文件。"""
     from .quota import MARKET_QUOTE_CURRENCIES, security_market_group
-    snapshot=open_snapshot(website_dir,as_of)
-    excluded = []
-    available=discover_indices(snapshot.directory,as_of,required_providers=(),exclude_stale=True,excluded=excluded)
+    if snapshot is None:
+        snapshot=open_snapshot(website_dir,as_of)
+    elif snapshot.as_of!=date_key(as_of) or snapshot.folder.parent!=Path(website_dir).resolve():
+        raise ValueError('清单快照与请求的日期或目录不符')
+    available,excluded=snapshot.index_catalog
     if index_code not in available:
         for record in excluded:
             if record['指数代码'] == index_code:
@@ -246,8 +250,9 @@ def load_index_basket(index_code, as_of, website_dir):
     if item['provider'] == 'ccx':
         original['源证券代码'] = original['证券代码']
         tickers = original['证券代码'].astype('string').str.strip().str.upper()
-        parsed = tickers.str.extract(r'^([A-Z0-9][A-Z0-9-]*(?:\.[A-Z0-9]+)?)\.(OO|O|N|HK)$', expand=True)
-        mapped = parsed[0] + parsed[1].map(CCX_MARKET_SUFFIXES)
+        parsed = tickers.str.extract(rf'^([A-Z0-9][A-Z0-9-]*(?:\.[A-Z0-9]+)?|{BRK_CLASS_PATTERN})\.(OO|O|N|HK)$', expand=True)
+        # 先统一美股行情代码，使同一股别的多种写法也被清单重复校验拦截。
+        mapped = parsed[0].map(us_quote_symbol,na_action='ignore') + parsed[1].map(CCX_MARKET_SUFFIXES)
         hk = parsed[1].eq('HK').fillna(False)
         valid_hk = parsed[0].str.fullmatch(r'\d{1,5}',na=False)
         mapped.loc[hk&~valid_hk]=pd.NA

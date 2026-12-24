@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import numpy as np
 import pandas as pd
+from .symbols import us_trade_symbol
 
 
 MSCI_CAP_CNY = Decimal('1500000000')
@@ -207,6 +208,7 @@ def match_gams(components, raw):
     """按证券代码和市场匹配额度；保留缺失，不把跨市场同代码混为一只股票。"""
     def symbol(value,group):
         text = str(value).strip().upper()
+        if group=='US': return us_trade_symbol(text)
         if re.fullmatch(r'\d+\.0',text): text = text[:-2]
         if text.isdigit() and group in {'KR','HK','JP'}:
             return str(int(text))  # 韩国等数字代码仅规范前导零，不跨市场合并。
@@ -216,13 +218,19 @@ def match_gams(components, raw):
     right['GAMS市场组'] = right['市场名称'].astype(str).str.strip().map(GAMS_MARKETS)
     for frame in (left,right):
         frame['GAMS匹配代码'] = [symbol(v,g) for v,g in zip(frame['证券代码'],frame['GAMS市场组'])]
+    us = left['GAMS市场组'].eq('US')
+    left.loc[us,'证券代码'] = left.loc[us,'GAMS匹配代码']
     keys = ['GAMS市场组','GAMS匹配代码']
     relevant = right.merge(left[keys].drop_duplicates(),on=keys,how='inner')
     if relevant.duplicated(keys).any():
         raise ValueError('GAMS相关证券在同一市场有重复记录，不能自动相加')
-    relevant['理论可用'] = pd.to_numeric(relevant['理论可用'],errors='raise')
+    relevant['理论可用'] = pd.to_numeric(relevant['理论可用'].replace('#N/A',np.nan),errors='raise')
     relevant = relevant.rename(columns={'市场名称':'GAMS市场名称'})
-    return left.merge(relevant[keys+['GAMS市场名称','理论可用']],on=keys,how='left',validate='many_to_one')
+    result = left.merge(relevant[keys+['GAMS市场名称','理论可用']],on=keys,how='left',validate='many_to_one')
+    result['GAMS核对'] = np.select(
+        [result['GAMS市场名称'].isna(),result['理论可用'].isna()],
+        ['未匹配','已匹配，理论可用缺失'],default='已匹配')
+    return result
 
 def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices=(),
                     solactive_indices=(), ccx_indices=(), occupied_cny=None, inventory_issues=None):
@@ -271,6 +279,11 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
         if np.isinf(quotas).any():
             raise ValueError(f"{index}额度包含无穷值")
         absent = group.loc[quotas.isna(), "证券代码"].tolist()
+        missing_reason = ''
+        if absent and 'GAMS核对' in group:
+            missing_reason = '；'.join(
+                f'GAMS{state} {"、".join(rows["证券代码"])}'
+                for state,rows in group.loc[quotas.isna()].groupby('GAMS核对',sort=False))
         status = "正常" if not absent else ("待核对：缺失额度" if missing_policy == "block" else "缺失额度按0")
         issue = (inventory_issues or {}).get(index, '')
         if issue:
@@ -326,7 +339,8 @@ def calculate_quota(components, usd_cny, missing_policy="block", *, msci_indices
         checks.append({"指数代码": index, "指数名称": name, "状态": status,
                        "未取整CNY上限": upper, "限制成分股": gams_binding, "该标的额度": gams_binding_quota,
                        '最终额度限制':binding,
-                       "缺失证券": "; ".join(absent), "库存核对提示": issue, "参考点位": float(levels.iloc[0]),
+                       "缺失证券": "; ".join(absent), "额度缺失原因":missing_reason,
+                       "库存核对提示": issue, "参考点位": float(levels.iloc[0]),
                        'GAMS篮子上限CNY':gams_upper,
                        'MSCI上限CNY':float(cap) if provider=='MSCI' else np.nan,
                        '已占用成本CNY':float(occupied) if occupied is not None else np.nan,
@@ -349,7 +363,7 @@ def quota_overview(table, checks, components):
     metadata = (components.groupby(['指数代码', '清单日期'], sort=False)['报价币种']
                 .agg(lambda values: '、'.join(sorted(set(values)))).rename('成分报价币种').reset_index())
     data = table.merge(metadata, on='指数代码', validate='one_to_one').merge(
-        checks[['指数代码', '缺失证券', '未取整CNY上限', '库存核对提示']], on='指数代码', validate='one_to_one')
+        checks[['指数代码', '缺失证券', '额度缺失原因', '未取整CNY上限', '库存核对提示']], on='指数代码', validate='one_to_one')
     rows = []
     for row in data.to_dict('records'):
         units = row['最大可做份数']
@@ -359,7 +373,7 @@ def quota_overview(table, checks, components):
             reason = row['库存核对提示']
         elif row['缺失证券']:
             status = '待核对' if pd.isna(units) else '缺失按零'
-            reason = 'GAMS缺失 ' + row['缺失证券']
+            reason = row['额度缺失原因'] or 'GAMS缺失 ' + row['缺失证券']
         elif units > 0:
             status = '可新增'
         elif row['未取整CNY上限'] > 0:

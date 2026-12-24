@@ -57,7 +57,7 @@ class ReferenceBasisTests(unittest.TestCase):
             expected+=len(codes)
             for code in codes:
                 with self.subTest(day=path.stem,code=code):
-                    basket,_,_=load_index_basket(code,path.stem,folder)
+                    basket,_,_=load_index_basket(code,path.stem,folder,snapshot=snap)
                     self.assertFalse(basket.empty)
                     count+=1
         self.assertGreater(expected,0)

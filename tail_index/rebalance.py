@@ -12,6 +12,7 @@ import pandas as pd
 from .adjustments import integer
 from .indexdata import date_key
 from .quota import security_market_group
+from .symbols import component_symbol
 from .tencent import US_MARKETS
 from .website import WebsiteSnapshot
 
@@ -245,7 +246,8 @@ def preview_rebalance(positions, *, trade_date, cutoff_at, decision_at, market='
         group = security_market_group(ticker)
         if group!=market:
             continue
-        symbol,exchange,_ = ticker.split()
+        symbol=component_symbol(ticker)
+        exchange=ticker.split()[1]
         if group=='HK':
             if not re.fullmatch(r'\d{1,5}',symbol):
                 raise ValueError(f'港股代码无效：{ticker}')

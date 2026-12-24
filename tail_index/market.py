@@ -8,6 +8,7 @@ import pandas as pd
 
 from .reports import day
 from .storage import atomic_json
+from .symbols import us_trade_symbol
 
 
 def require_completed_session(as_of,now=None,*,markets=None):
@@ -72,6 +73,7 @@ def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_ind
         if local.is_file(): manual_indices=local
     stk_columns=['证券代码','证券名称','当前价格','价格日期','来源','链接','行情代码','币种']
     stk = pd.DataFrame(cache['股票'],columns=stk_columns)
+    stk['证券代码']=stk['证券代码'].map(us_trade_symbol,na_action='ignore')
     if manual_indices:
         manual = pd.read_csv(manual_indices,dtype={'指数代码':str,'文件日期':str},encoding='utf-8-sig')
         needed = {'指数代码','收盘点位','价格日期','来源'}
@@ -109,7 +111,7 @@ def closing_prices(root,as_of,index_codes,stock_links,*,refresh=False,manual_ind
         manual['币种']=manual['币种'].astype(str).str.strip().str.upper()
         def canonical(code):
             padded=code.zfill(5)
-            return padded if code.isdigit() and str(stock_links.get(padded,'')).endswith(' HK Equity') else code
+            return padded if code.isdigit() and str(stock_links.get(padded,'')).endswith(' HK Equity') else us_trade_symbol(code)
         manual['证券代码']=manual['证券代码'].astype(str).str.strip().map(canonical)
         manual['链接'] = manual['证券代码'].map(stock_links)
         manual['证券名称'] = manual['证券代码']

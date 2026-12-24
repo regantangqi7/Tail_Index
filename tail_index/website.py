@@ -1,5 +1,6 @@
 """每个日期一个可校验ZIP资料缓存，业务入口可自行补取。"""
 from datetime import datetime, timedelta
+from functools import cached_property
 import hashlib
 from http.client import HTTPException
 import json
@@ -111,6 +112,14 @@ class WebsiteSnapshot:
             self.manual_files[remote] = (raw,path.resolve())
             self.directory['files'].append(dict(dir=provider_dir,name=name,path=remote,
                                                 date=self.as_of,size=len(raw)))
+
+    @cached_property
+    def index_catalog(self):
+        """仅本次打开的同日快照共享目录。各文件仍在 read 时核对内容。"""
+        excluded = []
+        selected = discover_indices(self.directory,self.as_of,required_providers=(),
+                                    exclude_stale=True,excluded=excluded)
+        return selected,excluded
 
     def source_info(self,item):
         if item['path'] in self.manual_files:
@@ -244,7 +253,7 @@ def ensure_snapshot(data_dir,as_of,*,refresh=False):
         snapshot = open_snapshot(data_dir,day)
         # 校验当前受支持、不过期的全部必要清单，包括实际CSV及SHA。
         # 旧程序保存过目录却未下载新供应商清单，也会触发自动重建。
-        selected = discover_indices(snapshot.directory,day,required_providers=(),exclude_stale=True)
+        selected,_ = snapshot.index_catalog
         for item in selected.values():
             snapshot.read(item)
     except SnapshotIntegrityError as error:

@@ -6,6 +6,7 @@ import re
 import pandas as pd
 from openpyxl import load_workbook
 from .order_template import read_template_markets,normalize_template_market
+from .symbols import us_trade_symbol
 
 HEADERS=['证券代码','交易市场','委托方向','价格类型','委托价格','委托数量','金额','金额币种','沽空标识']
 ORDER_COLUMNS=['证券代码','交易市场','委托方向','委托数量','沽空标识']
@@ -192,6 +193,7 @@ def inventory_suggestions(root,as_of,tables,components,*,position_file='',portfo
         if day(r['日期'])!=as_of: raise ValueError(f'组合持仓日期与建议调整日{as_of}不同，请重新导出本日持仓')
         market=str(r['交易市场']).strip()
         ticker=str(r['证券代码']).strip().upper()
+        if GAMS_MARKETS.get(market)=='US': ticker=us_trade_symbol(ticker)
         if re.fullmatch(r'\d+\.0',ticker): ticker=ticker[:-2]
         if market=='韩国交易所' and ticker.isdigit(): ticker=ticker.zfill(6)
         if GAMS_MARKETS.get(market)=='HK' and ticker.isdigit(): ticker=ticker.zfill(5)

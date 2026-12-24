@@ -8,13 +8,14 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 from .network import https_context,certificate_error
+from .symbols import BRK_CLASS_PATTERN, us_quote_symbol
 
 import pandas as pd
 
 QUOTE_URL = 'https://qt.gtimg.cn/q='
 DAY_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?'
 QUOTE_ROWS = re.compile(r'v_([A-Za-z0-9._-]+)="([^"]*)"')
-US_TICKER = re.compile(r'([A-Z0-9][A-Z0-9.-]*) (U[A-Z]|PQ) Equity')
+US_TICKER = re.compile(rf'([A-Z0-9][A-Z0-9.-]*|{BRK_CLASS_PATTERN}) (U[A-Z]|PQ) Equity')
 HK_TICKER = re.compile(r'(\d{5}) HK Equity')
 # 腾讯返回的市场代码，按市场核对清单，保留供应商真实代码用于审计。
 US_MARKETS = {
@@ -52,7 +53,7 @@ def positive(value):
 def us_market(ticker, raw_code):
     match = US_TICKER.fullmatch(ticker)
     symbol, _, venue = str(raw_code).rpartition('.')
-    if match is None or symbol != match[1]:
+    if match is None or symbol != us_quote_symbol(match[1]):
         raise ValueError(f'清单代码{ticker}与腾讯证券代码{raw_code}冲突')
     if venue not in US_MARKETS:
         raise ValueError(f'{ticker}腾讯市场代码{venue}尚未映射')
@@ -79,7 +80,7 @@ def _equity_rows(tickers, now):
         us = US_TICKER.fullmatch(ticker)
         if not hk and not us:
             raise ValueError(f'{ticker}不在当前美港股行情范围')
-        requests.setdefault(('hk'+hk[1]) if hk else ('us'+us[1]), []).append(ticker)
+        requests.setdefault(('hk'+hk[1]) if hk else ('us'+us_quote_symbol(us[1])), []).append(ticker)
     keys = list(requests)
     if not keys:
         return {}, []

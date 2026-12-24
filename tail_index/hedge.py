@@ -1,6 +1,7 @@
 """真实成交保留，异常对冲及理论调整建议独立列示；不生成交易指令。"""
 from decimal import Decimal, ROUND_HALF_UP
 import pandas as pd
+from .symbols import component_symbol
 
 
 def execution_warnings(stocks):
@@ -34,7 +35,7 @@ def position_checks(index_holdings, stock_holdings, components=None):
     """只列需要核查的仓位；理论先保留小数，再按原交易清单口径取整股。"""
     keys = ['客户名称','指数代码']
     coefficients = {} if components is None else {
-        (r['指数代码'],str(r['证券代码']).split()[0]):Decimal(str(r['每份指数股数']))
+        (r['指数代码'],component_symbol(r['证券代码'])):Decimal(str(r['每份指数股数']))
         for _,r in components.iterrows()}
     covered = {code for code,_ in coefficients}
     quantities = index_holdings.set_index(keys)['指数份数'].to_dict()
@@ -81,7 +82,7 @@ def inventory_checks(root,as_of,tables):
             try:
                 basket,date,files=load_index_basket(code,as_of,folder)
                 if date!=as_of: raise ValueError(f'本日清单缺失，缓存清单日期为{date}')
-                components.extend({'指数代码':code,'证券代码':r['证券代码'].split()[0],
+                components.extend({'指数代码':code,'证券代码':component_symbol(r['证券代码']),
                                    '每份指数股数':r['清单股数'],
                                    '市场组':security_market_group(r['证券代码']),
                                    '清单交易市场':r.get('清单交易市场','')}
